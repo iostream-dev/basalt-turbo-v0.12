@@ -1,5 +1,16 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+> ## Basalt Turbo v0.12 (Performance Fork)
+>
+> High-throughput performance fork of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) combining **Basalt `0.12.0` Qwen4 optimizations**, forward-ported Blackwell (`sm_120`) kernels from [`huimengya/basalt-5060ti-turbo`](https://github.com/huimengya/basalt-5060ti-turbo), **64-row tool-grammar linear copy verification**, **Windows WDDM RAM/loan engineering**, and **Python `serve/` fast-paths**.
+>
+> - **RTX 5070 Ti 16 GB (32 GB RAM, Windows 11, Qwen4-35B-A3B NVFP4):**
+>   - **Conversation:** `456.3 tok/s` · **Structured JSON:** `883.8 tok/s` · **Prose:** `329.4 tok/s` · **Grammar:** `441.8 tok/s`
+>   - **64K Prefill:** `22,752 tok/s` engine (`22,134 tok/s` wall, **0 SSD refills**)
+>   - **64-row Code Edit Copy Burst:** **`2,438.1 tok/s` engine** (`98%` accept, `51.1` tok/window)
+>   - **221K Context Needle-in-a-Haystack:** **100% verbatim recall** in `11.53s` (`0` SSD refills)
+> - **Read next:** **[v0.12 Architecture, Model Setup & Benchmarks (`TURBO.md`)](TURBO.md)** · **[All-GPUs Guide (`docs/GPU-GUIDE.md`)](docs/GPU-GUIDE.md)** · **[Credits (`CREDITS.md`)](CREDITS.md)**
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM
