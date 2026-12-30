@@ -11,6 +11,9 @@ import threading
 import time
 import uuid
 from collections import deque
+from itertools import islice
+from json.encoder import encode_basestring
+import math
 
 RECORDS = 100                  # requests kept in memory, per model
 CHARS = 131072                 # per field (input, output, reasoning, response, each tool call's arguments)
@@ -23,6 +26,315 @@ TOOL_CALLS = 64                # tool calls kept per request
 
 def _truncate(value: str) -> tuple[str, bool]:
     return value[:CHARS], len(value) > CHARS
+
+
+_JSON_DICT_FMT_2 = tuple(
+    ("{\n" + "  " * (d + 1), ",\n" + "  " * (d + 1), "\n" + "  " * d + "}") for d in range(64)
+)
+_JSON_SEQ_FMT_2 = tuple(
+    ("[\n" + "  " * (d + 1), ",\n" + "  " * (d + 1), "\n" + "  " * d + "]") for d in range(64)
+)
+
+
+class _JsonLimitReached(Exception):
+    pass
+
+
+def _might_exceed(obj, limit: int, *, indent: int | None) -> bool:
+    """Fast O(<=200 nodes) conservative check: False means `obj` is small enough for C `json.dumps`."""
+    if limit <= 0:
+        return True
+    budget = limit
+    pad = 16 if indent is not None else 4
+    nodes = 0
+    stack = [obj]
+    while stack:
+        v = stack.pop()
+        nodes += 1
+        if nodes > 48:
+            return True
+        t = type(v)
+        if t is str:
+            budget -= len(v) * 2 + 4
+        elif t is dict:
+            budget -= len(v) * pad + 4
+            if budget <= 0:
+                return True
+            for k, val in v.items():
+                if type(k) is str:
+                    budget -= len(k) + 4
+                else:
+                    budget -= 16
+                vt = type(val)
+                if vt is str:
+                    budget -= len(val) * 2 + 4
+                elif vt is dict or vt is list or vt is tuple:
+                    stack.append(val)
+                else:
+                    budget -= 16
+                if budget <= 0:
+                    return True
+            continue
+        elif t is list or t is tuple:
+            budget -= len(v) * pad + 4
+            if budget <= 0:
+                return True
+            for item in v:
+                it = type(item)
+                if it is str:
+                    budget -= len(item) * 2 + 4
+                elif it is dict or it is list or it is tuple:
+                    stack.append(item)
+                else:
+                    budget -= 16
+                if budget <= 0:
+                    return True
+            continue
+        else:
+            budget -= 16
+        if budget <= 0:
+            return True
+    return False
+
+
+def _bounded_json(obj, limit: int, *, indent: int | None = 2) -> tuple[str, bool]:
+    """Serialize `obj` identically to `json.dumps(obj, ensure_ascii=False, indent=indent)`, stopping once `limit`
+    characters are exceeded so giant requests never allocate or escape megabytes that `_truncate` would discard."""
+    if not _might_exceed(obj, limit, indent=indent):
+        raw = json.dumps(obj, ensure_ascii=False, indent=indent)
+        return raw[:limit], len(raw) > limit
+    cap = max(0, limit)
+    chunks: list[str] = []
+    append = chunks.append
+    rem = cap + 1
+    markers: set[int] = set()
+    enc_str = encode_basestring
+    int_repr = int.__repr__
+    float_repr = float.__repr__
+    pretty = indent is not None
+    fast2 = indent == 2
+    dict_fmt_2 = _JSON_DICT_FMT_2
+    seq_fmt_2 = _JSON_SEQ_FMT_2
+    step = " " * indent if pretty and not fast2 else "  "
+
+    def float_str(o: float) -> str:
+        if math.isfinite(o):
+            return float_repr(o)
+        if o != o:
+            return "NaN"
+        return "Infinity" if o > 0 else "-Infinity"
+
+    def key_str(k) -> str:
+        kt = type(k)
+        if kt is str:
+            return enc_str(k)
+        if k is True:
+            return '"true"'
+        if k is False:
+            return '"false"'
+        if k is None:
+            return '"null"'
+        if isinstance(k, int):
+            return '"' + int_repr(k) + '"'
+        if isinstance(k, float):
+            return '"' + float_str(k) + '"'
+        if isinstance(k, str):
+            return enc_str(k)
+        raise TypeError(f"keys must be str, int, float, bool or None, not {kt.__name__}")
+
+    def emit_dict(v: dict, depth: int) -> None:
+        nonlocal rem
+        if not v:
+            if 2 >= rem:
+                append("{}"[:rem])
+                rem = 0
+                raise _JsonLimitReached
+            append("{}")
+            rem -= 2
+            return
+        vid = id(v)
+        if vid in markers:
+            raise ValueError("Circular reference detected")
+        markers.add(vid)
+        try:
+            if fast2 and depth < 64:
+                d1 = depth + 1
+                head, sep, tail = dict_fmt_2[depth]
+            elif pretty:
+                d1 = depth + 1
+                nl1 = "\n" + step * d1
+                nl0 = "\n" + step * depth
+                head, sep, tail = "{" + nl1, "," + nl1, nl0 + "}"
+            else:
+                d1 = depth
+                head, sep, tail = "{", ", ", "}"
+            nh = len(head)
+            if nh >= rem:
+                append(head[:rem])
+                rem = 0
+                raise _JsonLimitReached
+            append(head)
+            rem -= nh
+            nsep = len(sep)
+            first = True
+            for k, val in v.items():
+                if first:
+                    first = False
+                else:
+                    if nsep >= rem:
+                        append(sep[:rem])
+                        rem = 0
+                        raise _JsonLimitReached
+                    append(sep)
+                    rem -= nsep
+                if type(k) is str:
+                    if len(k) >= rem:
+                        append(enc_str(k[:rem])[:rem])
+                        rem = 0
+                        raise _JsonLimitReached
+                    ks = enc_str(k) + ": "
+                else:
+                    ks = key_str(k) + ": "
+                nk = len(ks)
+                if nk >= rem:
+                    append(ks[:rem])
+                    rem = 0
+                    raise _JsonLimitReached
+                append(ks)
+                rem -= nk
+                walk(val, d1)
+            nt = len(tail)
+            if nt >= rem:
+                append(tail[:rem])
+                rem = 0
+                raise _JsonLimitReached
+            append(tail)
+            rem -= nt
+        finally:
+            markers.remove(vid)
+
+    def emit_seq(v, depth: int) -> None:
+        nonlocal rem
+        if not v:
+            if 2 >= rem:
+                append("[]"[:rem])
+                rem = 0
+                raise _JsonLimitReached
+            append("[]")
+            rem -= 2
+            return
+        vid = id(v)
+        if vid in markers:
+            raise ValueError("Circular reference detected")
+        markers.add(vid)
+        try:
+            if fast2 and depth < 64:
+                d1 = depth + 1
+                head, sep, tail = seq_fmt_2[depth]
+            elif pretty:
+                d1 = depth + 1
+                nl1 = "\n" + step * d1
+                nl0 = "\n" + step * depth
+                head, sep, tail = "[" + nl1, "," + nl1, nl0 + "]"
+            else:
+                d1 = depth
+                head, sep, tail = "[", ", ", "]"
+            nh = len(head)
+            if nh >= rem:
+                append(head[:rem])
+                rem = 0
+                raise _JsonLimitReached
+            append(head)
+            rem -= nh
+            nsep = len(sep)
+            first = True
+            for item in v:
+                if first:
+                    first = False
+                else:
+                    if nsep >= rem:
+                        append(sep[:rem])
+                        rem = 0
+                        raise _JsonLimitReached
+                    append(sep)
+                    rem -= nsep
+                walk(item, d1)
+            nt = len(tail)
+            if nt >= rem:
+                append(tail[:rem])
+                rem = 0
+                raise _JsonLimitReached
+            append(tail)
+            rem -= nt
+        finally:
+            markers.remove(vid)
+
+    def walk(v, depth: int) -> None:
+        nonlocal rem
+        t = type(v)
+        if t is str:
+            if len(v) >= rem:
+                append(enc_str(v[:rem])[:rem])
+                rem = 0
+                raise _JsonLimitReached
+            es = enc_str(v)
+            n = len(es)
+            if n >= rem:
+                append(es[:rem])
+                rem = 0
+                raise _JsonLimitReached
+            append(es)
+            rem -= n
+            return
+        if t is dict:
+            emit_dict(v, depth)
+            return
+        if t is list or t is tuple:
+            emit_seq(v, depth)
+            return
+        if v is None:
+            s = "null"
+        elif v is True:
+            s = "true"
+        elif v is False:
+            s = "false"
+        elif t is int:
+            s = int_repr(v)
+        elif t is float:
+            s = float_str(v)
+        elif isinstance(v, bool):
+            s = "true" if v else "false"
+        elif isinstance(v, int):
+            s = int_repr(v)
+        elif isinstance(v, float):
+            s = float_str(v)
+        elif isinstance(v, str):
+            if len(v) >= rem:
+                append(enc_str(v[:rem])[:rem])
+                rem = 0
+                raise _JsonLimitReached
+            s = enc_str(v)
+        elif isinstance(v, (list, tuple)):
+            emit_seq(v, depth)
+            return
+        elif isinstance(v, dict):
+            emit_dict(v, depth)
+            return
+        else:
+            raise TypeError(f"Object of type {t.__name__} is not JSON serializable")
+        ns = len(s)
+        if ns >= rem:
+            append(s[:rem])
+            rem = 0
+            raise _JsonLimitReached
+        append(s)
+        rem -= ns
+
+    try:
+        walk(obj, 0)
+    except _JsonLimitReached:
+        return "".join(chunks)[:cap], True
+    return "".join(chunks), False
 
 
 _SUMMARY_SKIP = frozenset(("input", "output", "reasoning", "response", "tools", "tool_calls"))
@@ -102,11 +414,11 @@ def _offered(tools) -> list:
         schema = fn.get("parameters") or fn.get("input_schema") or {}
         props = schema.get("properties") if isinstance(schema, dict) else None
         needed = schema.get("required") if isinstance(schema, dict) else None
-        needed = needed if isinstance(needed, list) else []
+        needed_set = set(needed) if isinstance(needed, list) else ()
         params = []
-        for pname, spec in list((props if isinstance(props, dict) else {}).items())[:TOOL_PARAMS]:
+        for pname, spec in islice((props if isinstance(props, dict) else {}).items(), TOOL_PARAMS):
             spec = spec if isinstance(spec, dict) else {}
-            params.append({"name": str(pname), "type": _schema_type(spec), "required": pname in needed,
+            params.append({"name": str(pname), "type": _schema_type(spec), "required": pname in needed_set,
                            "description": _line(spec.get("description"))})
         out.append({"name": str(name), "description": _line(fn.get("description")), "params": params})
     return out
@@ -133,10 +445,9 @@ class Monitor:
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
         try:
-            raw = json.dumps(req, ensure_ascii=False, indent=2)
+            text, cut = _bounded_json(req, CHARS, indent=2)
         except (TypeError, ValueError):
-            raw = repr(req)
-        text, cut = _truncate(raw)
+            text, cut = _truncate(repr(req))
         fmt = req.get("response_format")
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.svc.model,
                   "started_at": time.time(), "finished_at": None, "state": "queued",
@@ -351,10 +662,9 @@ class Monitor:
         if record is None:
             return
         try:
-            raw = json.dumps(obj, ensure_ascii=False)
+            body, cut = _bounded_json(obj, CHARS, indent=None)
         except (TypeError, ValueError):
-            raw = repr(obj)
-        body, cut = _truncate(raw)
+            body, cut = _truncate(repr(obj))
         error = None
         if code >= 400 and isinstance(obj, dict):
             detail = obj.get("error")

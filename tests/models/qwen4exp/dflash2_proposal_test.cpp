@@ -59,7 +59,7 @@ void plans() {
     const auto taps = Dflash2Drafter::prompt_taps();
     constexpr int ld = 5 * 2048;
     check(taps.scratch_rows == 256 && taps.rows == 2048, "prompt scratch is chunked but taps span the full prompt chunk");
-    check(taps.device_bytes(ld) == 80ULL << 20, "plan and device fallback include every prompt tap row");
+    check(taps.device_bytes(ld) == 40ULL << 20, "plan and device fallback include every prompt tap row");
     check(taps.device_bytes(ld, true) == 0, "mapped prompt taps consume no device buffer");
     int all[slots];
     for (int i = 0; i < slots; ++i) all[i] = i;

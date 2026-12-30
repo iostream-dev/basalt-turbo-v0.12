@@ -49,40 +49,81 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
+    const int policy_w = sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
+                                     : bpolicy->window(sl.dprob, sl.n_dr);
+    w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : policy_w, most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
+    sl.copy_series_active = false;
+    sl.copy_wide_active = false;
+    const bool sampled = sampled_copies(b);
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), available, greedy, constrained);
-        const int extra = lone_round && greedy && !constrained
-            ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
-        const int rows = extra > lookup && extra <= available ? extra : lookup;
-        if ((size_t) rows > sl.sbuf.size()) sl.sbuf.resize((size_t) rows);
-        const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
-        int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr, fields) : 0;
-        // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
-        if (rows > lookup && series + 1 != rows) series = 0;
-        if (series > 0) {
-            w.T = series + 1;
+        // A second slot may have joined, or the planner may call again with a smaller share.
+        // A prepared copy (edit, splice, wide quote, or sampled series) is usable only intact on a lone slot.
+        if (lone_round && sl.copy_rows > 0 &&
+            sl.copy_rows <= std::max(s.max_lookup_window(), s.solo_copy_window()) &&
+            (int64_t) sl.copy_rows <= available && (size_t) (sl.copy_rows - 1) <= sl.sbuf.size()) {
+            w.T = sl.copy_rows;
             w.from_sfx = true;
+            w.match = sl.copy_match;
+            sl.copy_series_active = sl.copy_series;
+            sl.copy_wide_active = !sl.copy_series && !sl.copy_edit && sl.copy_rows > s.max_window();
         } else {
-            const int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
-            w.match = sl.sfx->last_match();
-            const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
-            if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                               : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
-                if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
-                    w.T = std::min(pk.t, lookup);
-                    w.from_sfx = true;
+            sl.copy_rows = 0;   // a smaller share or shared round reuses the proposal buffer
+            sl.copy_match = 0;
+            sl.copy_series = false;
+            sl.copy_edit = false;
+            const int widest = s.max_lookup_window();
+            // sampled or constrained: as wide as this request's own copies have earned, as in the solo loop
+            int copy_cap = 0, series_cap = 0;
+            if ((!greedy || constrained) && widest > most && available > most) {
+                int32_t next = 0;
+                if (sl.sfx->propose(1, &next) > 0) copy_cap = sl.wide_copy.cap(s.max_window(), widest, sl.sfx->last_match());
+                series_cap = sl.wide_copy.series_cap(s.max_window(), widest);
+            }
+            const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, greedy, constrained, copy_cap);
+            const int series_rows = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, greedy, constrained, series_cap);
+            const int extra = lone_round && greedy && !constrained
+                ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
+            const int rows = extra > series_rows && extra <= available ? extra : series_rows;
+            if ((size_t) std::max(rows, lookup) > sl.sbuf.size()) sl.sbuf.resize((size_t) std::max(rows, lookup));
+            const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
+            int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(),
+                                                     greedy ? sl.dr : nullptr, greedy ? sl.n_dr : 0, fields) : 0;
+            // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
+            if (rows > series_rows && series + 1 != rows) series = 0;
+            if (series > 0) {
+                w.T = series + 1;
+                w.from_sfx = true;
+            } else {
+                const int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
+                w.match = sl.sfx->last_match();
+                const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+                if (k > 0 && basalt::spec::SuffixDrafter::lookup_adopt_allowed(
+                                 sl.n_dr, sl.sbuf[0], sl.n_dr > 0 ? sl.dr[0] : -1, allow_override, !greedy)) {
+                    const bool parts = greedy && is_tree && !std::equal(sl.sbuf.begin(), sl.sbuf.begin() + std::min(k, sl.n_dr), sl.dr);
+                    const int neural_n = std::min(sampled_req ? std::min(sl.n_dr_neural, sl.n_dr) : sl.n_dr, most - 1);
+                    const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree
+                        ? bpolicy->choose(w.T, k, w.match, sampled, parts)
+                        : bpolicy->choose_window(sl.dprob, neural_n, k, w.match, sampled, sampled_req);
+                    if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
+                        w.T = std::min(pk.t, lookup);
+                        w.from_sfx = true;
+                    }
                 }
             }
         }
+    } else if (sl.copy_rows > 0) {
+        sl.copy_rows = 0;
+        sl.copy_match = 0;
+        sl.copy_series = false;
+        sl.copy_edit = false;
     }
     int T = w.T;
     std::copy(sl.dprob, sl.dprob + std::min(T - 1, sl.n_dr), w.chance);
@@ -93,20 +134,34 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
         const int n_in = T - 1;
-        const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
-        const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
+        const bool wide_tile = w.from_sfx && T > s.max_lookup_window();
+        // a copy wider than the drafter's window keeps its own rows: every token the grammar takes stays in it
+        const int width = wide_tile ? T
+                          : (w.from_sfx && T > s.max_window() ? std::min(T, s.max_lookup_window()) : most);
+        const int cap = wide_tile
+            ? n_in
+            : (int) std::min<int64_t>((int64_t) (width - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
+        const bool allow_extend = !wide_tile && (w.from_sfx || sp.greedy || sp.temperature <= 0.0f);
         int max_extend_kept = 0;
         if (allow_extend) {
             double joint = 1.0;
             for (; max_extend_kept < n_in; ++max_extend_kept) {
-                joint *= w.from_sfx ? bpolicy->lookup_rate(w.match) : bpolicy->chance_rate(w.chance[max_extend_kept]);
+                joint *= w.from_sfx ? bpolicy->lookup_rate(w.match, sampled) : bpolicy->chance_rate(w.chance[max_extend_kept]);
                 if (joint < 0.60) break;
             }
         }
         // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
-        const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, s.copy_drafts(), allow_extend, false, max_extend_kept);
+        // Wide linear copies (> max_lookup_window) only prune and round down to a supported tile width (64, 32, 16)
+        // or within 1..most so Verifier::run_begin never receives an unsupported window width.
+        const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, !wide_tile && s.copy_drafts(), allow_extend, false, max_extend_kept);
         if (gr.pruned || gr.added) {
-            T = w.T = gr.n + 1;
+            const bool sampled_neural = !(sp.greedy || sp.temperature <= 0.0f) && !w.from_sfx;
+            int next_t = basalt::program::grammar::Guard::window_drafts(gr, width - 1, sampled_neural) + 1;
+            if (wide_tile && next_t > most) {
+                const int tile = basalt::spec::SuffixDrafter::copy_tile(next_t, T);
+                next_t = tile > most ? tile : most;
+            }
+            T = w.T = next_t;
             w.from_grammar = true;
             grammar_added = gr.added;
             if (!w.from_sfx) w.n_neural = gr.kept;
@@ -123,7 +178,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
-    w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    w.d.drawn_drafts = !w.from_sfx && !sl.hybrid && !grammar_added && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -316,6 +371,37 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     }
     stats_window(b, T - 1, std::max(0, emit_a), emitted);
     sl.n_dr = 0;
+    sl.n_dr_neural = 0;
+    sl.hybrid = false;
+    const double wide_min_acc = basalt::core::exp_flag("wide_copy_min_acc", 0.50);
+    if (sl.copy_series_active) {
+        if (a < T - 1) {
+            const bool early = wide_min_acc > 0.0 && (double) a < wide_min_acc * (double) (T - 1);
+            if (early) {
+                sl.series_fail_streak = std::min(sl.series_fail_streak + 1, 4);
+                sl.series_backoff = 4 << sl.series_fail_streak;
+            } else {
+                sl.series_backoff = 4;
+            }
+        } else {
+            sl.series_fail_streak = 0;
+        }
+    }
+    if (sl.copy_wide_active) {
+        const bool early = wide_min_acc > 0.0 && (double) a < wide_min_acc * (double) (T - 1);
+        if (early) {
+            sl.wide_copy_fail_streak = std::min(sl.wide_copy_fail_streak + 1, 4);
+            sl.wide_copy_backoff = 2 << sl.wide_copy_fail_streak;
+        } else {
+            sl.wide_copy_fail_streak = 0;
+        }
+    }
+    sl.copy_series_active = false;
+    sl.copy_wide_active = false;
+    sl.copy_rows = 0;
+    sl.copy_match = 0;
+    sl.copy_series = false;
+    sl.copy_edit = false;
     w.a = a;
     w.line = line;
     w.fin = fin;
@@ -324,19 +410,154 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more than
     // max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
     if (w.want > 0 && sl.sfx && lone_round) {
-        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf.data());
-        const int m = sl.sfx->last_match();
-        // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
-        // what leaves the neural drafts behind them
+        // A request whose grammar is on checks prepared wide copies with Guard::refine_drafts before skipping
+        // the neural drafter; if the grammar prunes a wide copy below 16 rows, copy_rows is cleared and the normal
+        // drafter still runs.
+        static const bool stage_on = basalt::core::exp_flag("stage_copy", 1) != 0;
         const bool grammar_window = sl.guard != nullptr && sl.guard->on();
-        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
+        const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
+        const bool sampled = sampled_copies(b);
+        const bool plain = sl.lp_top < 0 && s.window_limit(sl.p) == 0;
+        const int64_t avail = std::min<int64_t>(ctx - sl.p, sl.max_new - sl.produced);
+        const int lookup_cap = std::max(s.max_lookup_window(), s.solo_copy_window());
+        const int width = stage_on && plain ? basalt::spec::SuffixDrafter::copy_tile(avail, lookup_cap) : 0;
+        const int ord_widest = s.max_lookup_window();
+        const int ord_room = stage_on && plain ? (int) std::min<int64_t>(avail, ord_widest) : 0;
+        const int buf_need = std::max({width, ord_room, s.max_window()});
+        if ((size_t) buf_need > sl.sbuf.size()) sl.sbuf.resize((size_t) buf_need);
+        // The guard has already scanned this window's output, so its state is current here.
+        const auto keep_legal = [&] {
+            if (!grammar_window || sl.copy_rows <= s.max_window()) return;
+            const int n = sl.copy_rows - 1;
+            const auto r = sl.guard->refine_drafts(sl.sbuf.data(), n, n,
+                                                   /*allow_append=*/false, /*allow_extend=*/false, /*record_stats=*/false);
+            if (r.kept < n) {
+                const int tile = basalt::spec::SuffixDrafter::copy_tile(r.kept + 1, sl.copy_rows);
+                sl.copy_rows = tile > s.max_window() ? tile : 0;
+                if (sl.copy_rows == 0) {
+                    sl.copy_match = 0;
+                    sl.copy_series = false;
+                    sl.copy_edit = false;
+                }
+            }
+        };
+        if (width > s.max_window()) {
+            sl.copy_rows = sl.sfx->resume_edit(width, sl.sbuf.data());
+            if (sl.copy_rows > 0) sl.copy_edit = true;
+            keep_legal();
+        }
+        if (sl.copy_rows > 0) {
             w.want = 0;
-            w.sfx_skip = m;
-            w.sfx_skip_k = k;
-        } else if (w.from_sfx && !w.match && !grammar_window && w.kept == T && s.skip_draft_for_series(T) &&
-                   series_continues(s, *sl.sfx, (size_t) sl.produced, T, sl.p,
-                                    std::min<int64_t>(ctx - sl.p, sl.max_new - sl.produced), sl.sbuf.data())) {
-            w.want = 0;
+        } else {
+            size_t source = 0;
+            const int k = sl.sfx->propose(buf_need - 1, sl.sbuf.data(), &source);
+            const int m = sl.sfx->last_match();
+            const size_t prompt = sl.sfx->size() - std::min(sl.sfx->size(), (size_t) sl.produced);
+            const int quote = width > s.max_window()
+                ? basalt::spec::SuffixDrafter::quote_rows(m, prompt, source, std::min(width, k + 1)) : 0;
+            const bool quote_ok = quote > s.max_window();
+            const bool edited = quote_ok && sl.sfx->edit(prompt, source, quote - 1, sl.sbuf.data());
+            const bool allow_wide_nonedit = sl.wide_copy_backoff <= 0;
+            if (sl.wide_copy_backoff > 0) --sl.wide_copy_backoff;
+            bool accepted = false;
+            if (quote_ok && (edited || (allow_wide_nonedit && (greedy || bpolicy->lookup_rate(m, sampled) >= 0.85)))) {
+                int q_rows = quote;
+                if (!edited && !greedy) {
+                    const int wcap = sl.wide_copy.cap(s.max_window(), lookup_cap, m);
+                    q_rows = basalt::spec::SuffixDrafter::copy_tile(std::min(quote, wcap), quote);
+                }
+                if (q_rows > s.max_window()) {
+                    sl.copy_rows = q_rows;
+                    sl.copy_match = edited ? 0 : m;
+                    sl.copy_edit = edited;
+                    keep_legal();
+                    if (sl.copy_rows > 0) {
+                        w.want = 0;
+                        if (!edited) {
+                            w.sfx_skip = m;
+                            w.sfx_skip_k = sl.copy_rows - 1;
+                        }
+                        accepted = true;
+                    }
+                }
+            }
+            if (!accepted && !edited && allow_wide_nonedit && width > s.max_window()) {
+                const int eff_width = greedy ? width : std::min(width, sl.wide_copy.cap(s.max_window(), lookup_cap, m));
+                const int tile = basalt::spec::SuffixDrafter::copy_tile(k + 1, eff_width);
+                if (tile > s.max_window() &&
+                    sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m, sampled) >= 0.90, false)) {
+                    sl.copy_rows = tile;
+                    sl.copy_match = m;
+                    keep_legal();
+                    if (sl.copy_rows > s.max_window()) {
+                        w.want = 0;
+                        w.sfx_skip = m;
+                        w.sfx_skip_k = sl.copy_rows - 1;
+                        accepted = true;
+                    }
+                }
+            }
+            if (!accepted && !edited && stage_on && plain && s.max_window() >= 4 && ord_room >= s.max_window() &&
+                m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m, sampled) >= 0.90) {
+                // Stage a trusted exact copy within ordinary lookup width (including grammar-validated copies
+                // so a reliable verbatim span under a grammar skips the drafter launch too).
+                const bool free_greedy = greedy && !grammar_window;
+                const int cap = free_greedy ? ord_room : std::min(ord_room, sl.wide_copy.cap(s.max_window(), ord_widest, m));
+                int n_st = std::min(k, cap - 1);
+                if (grammar_window && n_st > 0)
+                    n_st = sl.guard->refine_drafts(sl.sbuf.data(), n_st, n_st,
+                                                   /*allow_append=*/false, /*allow_extend=*/false, /*record_stats=*/false).kept;
+                if (n_st + 1 >= s.max_window()) {
+                    sl.copy_rows = n_st + 1;
+                    sl.copy_match = m;
+                    w.want = 0;
+                    w.sfx_skip = m;
+                    w.sfx_skip_k = n_st;
+                    accepted = true;
+                }
+            }
+            if (!accepted && sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m, sampled) >= 0.90, grammar_window)) {
+                w.want = 0;
+                w.sfx_skip = m;
+                w.sfx_skip_k = k;
+                accepted = true;
+            }
+            if (!accepted && w.from_sfx && !w.match && w.kept == T && s.skip_draft_for_series(T) &&
+                (!grammar_window || T > s.max_lookup_window()) &&
+                series_continues(s, *sl.sfx, (size_t) sl.produced, T, sl.p, avail, sl.sbuf.data())) {
+                if (T > s.max_lookup_window()) {
+                    sl.copy_rows = T;
+                    sl.copy_match = 0;
+                    sl.copy_series = true;
+                    keep_legal();
+                    if (sl.copy_rows > 0) {
+                        w.want = 0;
+                        accepted = true;
+                    }
+                } else {
+                    w.want = 0;
+                    accepted = true;
+                }
+            }
+            const bool allow_greedy_wide_series = basalt::core::exp_flag("greedy_wide_series", 0.0) != 0.0;
+            if (!accepted && (!greedy || allow_greedy_wide_series) && width > s.max_window() && sl.produced > 0) {
+                // Wide numeric series (both greedy and sampled): verify a complete series tile directly
+                // (w.d.drawn_drafts = false), backing off after any partial accept.
+                if (sl.series_backoff > 0) {
+                    --sl.series_backoff;
+                } else {
+                    const auto bytes = [this](int32_t id) { return token_bytes(id); };
+                    const int sk = sl.sfx->propose_series((size_t) sl.produced, width - 1, sl.sbuf.data(), bytes,
+                                                          [this](std::string_view sv) { return text_tokenizer.whole_id(sv); }, false);
+                    if (sk == width - 1) {
+                        sl.copy_rows = width;
+                        sl.copy_series = true;
+                        keep_legal();
+                        if (sl.copy_rows > 0) w.want = 0;
+                    }
+                }
+            }
         }
     }
     w.drafting = false;
@@ -434,35 +655,72 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
+        sl.n_dr_neural = sl.n_dr;
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
+        const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+        const bool det_draft = !sp.draw_drafts || sp.greedy || sp.temperature <= 0.0f;
+        // Splice deterministic continuations from a full neural block: rescues weak mid-block tokens
+        // and widens back into verbatim prompt text after an edit. Never splice sampled drawn drafts.
+        const int splice_cap = std::max(s.max_lookup_window(), s.solo_copy_window());
+        if (det_draft && lone_round && sl.sfx && max_n == 7 && sl.n_dr == max_n && sl.lp_top < 0 &&
+            s.window_limit(sl.p) == 0 && splice_cap > s.max_window()) {
+            const int64_t avail = std::min<int64_t>(sl.max_new - sl.produced, slot_context(b) - sl.p);
+            const int width = basalt::spec::SuffixDrafter::copy_tile(avail, splice_cap);
+            const int room = width > 0 ? width : (int) std::min<int64_t>(avail, s.max_window());
+            if (room >= 4) {
+                if ((size_t) room > sl.sbuf.size()) sl.sbuf.resize((size_t) room);
+                sl.copy_rows = sl.sfx->splice(sl.dr, sl.dprob, sl.n_dr, room, sl.sbuf.data());
+                if (sl.guard && sl.guard->on() && sl.copy_rows > s.max_window()) {
+                    const int n = sl.copy_rows - 1;
+                    const auto r = sl.guard->refine_drafts(sl.sbuf.data(), n, n, false, false, false);
+                    if (r.kept < n) {
+                        const int tile = basalt::spec::SuffixDrafter::copy_tile(r.kept + 1, sl.copy_rows);
+                        sl.copy_rows = tile > s.max_window() ? tile : 0;
+                    }
+                }
+                sl.copy_match = 0;
+                sl.copy_series = false;
+                sl.copy_edit = false;
+            }
+        }
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
         if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
-            if (joint >= 0.60) {
+            const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
+            const bool allow_tail = !sampled_req ||
+                                    bpolicy->window(sl.dprob, sl.n_dr_neural, /*causal=*/true) >=
+                                        std::min(sl.n_dr_neural + 1, bpolicy->max_t());
+            if (joint >= 0.60 && allow_tail) {
                 int tail_match = 0;
                 const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
                 if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) bpolicy->lookup_rate(tail_match);
+                    const float q = (float) bpolicy->lookup_rate(tail_match, sampled_copies(b));
                     for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
                     sl.n_dr += ext;
+                    sl.hybrid = true;
                 }
             }
         }
     } else {
         sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
+        sl.n_dr_neural = 0;
     }
     // The policy's lesson for this window, as the solo loop's observe_policy takes it. A window whose launch the lookup
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
+        if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+            !(sp.greedy || sp.temperature <= 0.0f) || (sl.guard && sl.guard->on()))
+            sl.wide_copy.observe(s.max_window(), std::max(s.max_lookup_window(), s.solo_copy_window()),
+                                 w.from_sfx, w.match, T, a);
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
-                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
+                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));
                 else bpolicy->observe_window(w.chance, T, a, ms);
             } else {
-                bpolicy->observe_cost(T, ms);
+                if (T <= basalt::spec::DraftPolicy::kMaxT) bpolicy->observe_cost(T, ms);   // a longer series says nothing about its cost
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
             }
         } else if (!w.from_sfx) {
@@ -555,6 +813,20 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.swap.clear();
     sl.swap_state.clear();
     sl.active = false;
+    sl.hybrid = false;
+    sl.copy_rows = 0;
+    sl.copy_match = 0;
+    sl.copy_series = false;
+    sl.copy_series_active = false;
+    sl.copy_edit = false;
+    sl.copy_wide_active = false;
+    sl.series_backoff = 0;
+    sl.series_fail_streak = 0;
+    sl.n_dr = 0;
+    sl.n_dr_neural = 0;
+    sl.wide_copy = basalt::spec::WideCopy();
+    sl.wide_copy_backoff = 0;
+    sl.wide_copy_fail_streak = 0;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     if (sl.decode_only) {
         slot_session(b).set_adapter(0);

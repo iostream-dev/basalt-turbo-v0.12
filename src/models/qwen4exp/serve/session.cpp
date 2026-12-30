@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
+#include "copy_window.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
@@ -70,6 +71,9 @@ void Session::reset() {
 // whole draft windows fill two windows or more run as that many full windows a round (a window reads every expert once,
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int Session::round_rows(int slots) const {
+    // The segmented planner still caps mixed batches. A lone slot can use the solo
+    // copy graph, including when the server was configured for several conversations.
+    if (slots == 1 && solo_now() && e_.ver.wide_copies()) return (std::min)(batch_capacity(), solo_copy_window());
     if (e_.ver.zero_doorbell()) {
         // Budget for lookup proposals up to the per-segment limit. The planner packs only the
         // rows actually proposed, so a neural-only round still uses the drafter's block width.
@@ -118,13 +122,25 @@ int Session::max_window() const {
 }
 
 bool Session::skip_draft_for_series(int rows) const {
-    return rows > max_window() && rows == max_lookup_window();
+    return rows > max_window() && (rows == max_lookup_window() || (e_.ver.wide_copies() && rows == solo_copy_window()));
+}
+
+int Session::solo_copy_window() const {
+    const int n = max_window();
+    if (e_.adapter_of(b_) >= 0) return n;
+    return e_.ver.wide_copies() && n > 1 && n < e_.ver.solo_max_t() ? e_.ver.solo_max_t() : n;
+}
+
+int Session::solo_prompt_tail(int64_t rows) const {
+    if ((e_.df_on && e_.dflash2.tap_dump_active()) || rows - 1 > e_.o.short_read || !e_.ver.wide_copies() || e_.read_others_) return 1;
+    return copy_tail(rows, max_window(), (std::min)(32, solo_copy_window()));
 }
 
 int Session::max_lookup_window() const {
     // Request storage must fit the widest round even if several slots were active at admission.
+    // Wide linear copies use solo_copy_window() at fixed tile widths, keeping ordinary lookups within ordinary_solo_max_t().
     if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
-    return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
+    return e_.batch_spec ? (std::min)(e_.S, e_.ver.ordinary_solo_max_t()) : 1;
 }
 
 int Session::solo_series_rows(const SeriesHistory& h) const {
@@ -147,6 +163,7 @@ int Session::solo_series_rows(const SeriesHistory& h) const {
 int Session::window_limit(int64_t) const {
     // The first window may fall back to a segment if the slot cannot bind its solo graphs.
     // Only an already bound slot can use the extra rows, and only while it runs alone.
+    if (e_.ver.wide_copies() && !solo_now()) return max_window();
     if (e_.solo() || e_.S <= basalt::kernels::kSegMaxT) return 0;
     return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ && e_.adapter_of(b_) < 0 ? 0 : basalt::kernels::kSegMaxT;
 }
@@ -154,9 +171,15 @@ int Session::window_limit(int64_t) const {
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {
-    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec
+    return !(e_.df_on && e_.dflash2.tap_dump_active()) && !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec
                ? std::min(e_.S, basalt::kernels::kSegMaxT)
                : 1;
+}
+bool Session::fold_read_tail(const int32_t* tokens, int rows) {
+    if (rows < 1 || rows >= prompt_fold_window() || rows >= max_window() || !e_.solo_allowed() ||
+        e_.multi_gpu || e_.tp.active || e_.adapter_of(b_) >= 0) return false;
+    e_.dflash2.note_prompt(tokens, rows);
+    return true;
 }
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
@@ -887,10 +910,14 @@ int Session::prefill_alone_rows() const {
     return kAloneRows;
 }
 
-// --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts
-// it routes, and a read across cards overlaps its chunks: both stay one part.
+// --prompt-cache-every, where the cache holds every expert or RAM-backed prompt loans make stride chunks cheap:
+// a shorter part costs little there. Else each chunk streams from disk, and a read across cards overlaps its chunks:
+// both stay one part.
 int64_t Session::prompt_checkpoint_rows() const {
-    if (!e_.stages.empty() || e_.split_ready || e_.xcache.slots() < e_.g.n_layers * e_.g.n_expert) return 0;
+    if (!e_.stages.empty() || e_.split_ready) return 0;
+    const bool full_vram = e_.xcache.slots() >= e_.g.n_layers * e_.g.n_expert;
+    const bool ram_backed_loans = e_.o.prompt_lend_ram_mib != 0;
+    if (!full_vram && !ram_backed_loans) return 0;
     return std::max<int64_t>(e_.o.prompt_cache_every, 0);
 }
 
@@ -938,6 +965,11 @@ void Session::end_prompt() {
     std::vector<uint32_t> hist;
     int64_t hist_tokens = 0;
     if (!e_.read_finish(b_, hist, hist_tokens, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
+    if (e_.df_on && e_.dflash2.tap_dump_active()) {
+        std::string derr;
+        if (!e_.dflash2.tap_dump_end_sequence(derr))
+            basalt::log::warn("basalt serve", "tap_dump end_sequence: %s", derr.c_str());
+    }
     // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
@@ -945,6 +977,8 @@ void Session::end_prompt() {
     if (!hist.empty() && e_.slots_running_ <= 1)
         seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
                                e_.g.n_expert, e_.peer);
+    if (e_.o.batch > 1 && !e_.finish_loan_return(true, err))
+        basalt::log::warn("basalt serve", "the prompt's expert loan: %s", err.c_str());
 }
 
 Result Session::round_begin(int running) {

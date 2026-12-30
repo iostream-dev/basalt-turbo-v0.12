@@ -48,6 +48,25 @@ inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaini
     return remaining >= floor;
 }
 
+/// The most prompt rows read whole in a row before the replies they hold back start (prompt_burst_whole).
+constexpr int64_t kPromptBurstMax = 65536;
+
+/// True when a read of `rows` rows goes whole because every running slot was only just admitted: the prompts arrived together,
+/// and reading them beside the first replies ends the last one later. A slot that has run a window is never held for it. Slot 0's
+/// request may draw its first token before it joins the batch: that token alone does not end the burst.
+/// `held`: the rows read since the last window; `burst_rows`: the model's prefill_burst_rows, 0 for never.
+template <class Slots>
+bool prompt_burst_whole(const Slots& slots, int64_t rows, int64_t held, int64_t burst_rows) {
+    if (rows >= burst_rows || held + rows > kPromptBurstMax) return false;
+    bool fresh = false;
+    for (const auto& s : slots) {
+        if (!s.active || s.swapped) continue;   // a swapped-out slot runs no window the read could hold
+        if (s.produced > 1 || s.windows > 0) return false;   // a scoring slot counts its rows, not its windows
+        fresh = true;
+    }
+    return fresh;
+}
+
 /// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
 /// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), and a stop for a slot
 /// that is not running (one that ended meanwhile, or the slot being admitted). These lines do not hold running slots
@@ -88,6 +107,11 @@ inline uint64_t window_counter(uint64_t drawn, int forced) { return drawn - (uin
 /// prompt (`to` == `n` - 1, past `at`) and fits in `rows`.
 inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_t n, int64_t rows) {
     return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
+}
+
+/// A full read has no room for the reply's input. Never fold across a checkpoint or into an empty reply.
+inline bool join_read_tail(int64_t at, int64_t to, int64_t n, int width, int64_t max_new) {
+    return max_new > 0 && to == n - 1 && at >= 0 && at < to && to - at < width;
 }
 
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.

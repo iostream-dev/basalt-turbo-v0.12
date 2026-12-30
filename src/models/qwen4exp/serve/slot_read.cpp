@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/slot_read.cpp - prompt reads a slot's session asks of the engine (batched and short-window
 // reads, pause and loan release).
 #include "prompt_read.hpp"
+#include "copy_window.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 
@@ -206,6 +207,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
+                        !(df_on && dflash2.tap_dump_active()) &&
                         read_windows_ok(r.pos, r.pos + r.n_tokens);
     if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
         !vis_ensure(b, r.pos + r.n_tokens, window, e)) {
@@ -262,13 +264,16 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
     basalt::model::ModelSession* ms = &self;
     // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
     // graphs warm_graphs captured. A row's bits do not depend on its window's width.
-    int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
-    if (W > basalt::kernels::kSegMaxT && !solo())
+    const bool wide = df_on && !read_others_ && self.solo_copy_window() > S &&
+                      (solo() || solo_enter(self.slot(), a));
+    const int normal = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
+    int W = wide ? std::min(32, self.solo_copy_window()) : normal;
+    if (!wide && W > basalt::kernels::kSegMaxT && !solo())
         W = solo_enter(self.slot(), a) ? ver.solo_max_t(rview(self.slot())) : basalt::kernels::kSegMaxT;
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
-        const int T = (int) std::min<int64_t>(W, b - q);
+        const int T = wide ? copy_rows(b - q, normal, W) : (int) std::min<int64_t>(W, b - q);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];
             nxt[(size_t) t] = (int32_t) ids[q + t + 1];
@@ -313,6 +318,27 @@ bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_token
 // drafters keep the prompt they learned at its first part, and the read keeps its buffers of its own for that chunk.
 bool Engine::read_pause(std::string& e) {
     sp.set_ple_warm(nullptr, 0, 0, 0);
+    // Keep a single-card prompt loan bound across between-round decode turns so the next chunk reuses
+    // the same layout without refilling and re-evicting the borrowed tail experts.
+    bool lent_in_ram = pf_parts.size() == 1 && !pf_parts[0].lent.empty() && (srcp != &src || src.complement_ready());
+    if (lent_in_ram && srcp == &src) {
+        for (const auto& [expert, slot] : pf_parts[0].lent) {
+            (void) slot;
+            if (!src.has_resident(expert / g.n_expert, expert % g.n_expert)) {
+                lent_in_ram = false;
+                break;
+            }
+        }
+    }
+    const bool keep = keep_between_loan(o.reproducible, o.diag_fixed_experts, o.adapt_swaps, turns, !stages.empty(),
+                                        peer.valid(), !xpeers.empty(), tp.active, o.no_pool, ver.loan_cpu_misses(),
+                                        pf_parts.size(), pf_parts.size() == 1 && !pf_parts[0].lent.empty(),
+                                        pf_parts.size() == 1 && pf_parts[0].own != nullptr, lent_in_ram);
+    if (keep) {
+        sp.set_session(ss);
+        if (mtp_on) mtp.set_ple_session(&ss);
+        return true;
+    }
     return read_release({}, false, e);
 }
 

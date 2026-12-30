@@ -44,23 +44,33 @@ class Qwen4Template:
         text there is text) and the offsets between segments. The model's tokenizer reads each segment on its own, so
         tokenizing starts afresh at every cut."""
         # text the client sent in parts is read part by part, as the encoder takes a list of text parts
-        messages = [dict(m, content=[{"type": "text", "text": p} for p in m["content"].parts])
-                    if isinstance(m.get("content"), frontend.TextParts) else m for m in messages]
+        text_parts = frontend.TextParts
+        if any(isinstance(m.get("content"), text_parts) for m in messages):
+            messages = [dict(m, content=[{"type": "text", "text": p} for p in m["content"].parts])
+                        if isinstance(m.get("content"), text_parts) else m for m in messages]
         try:
             segments = self.encoder.encode(messages, tools, add_generation_prompt=add_generation_prompt,
                                            enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
                                            preserve_thinking=preserve_thinking, terse=terse)
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             raise frontend.TemplateRequestError(str(e)) from None
-        texts, plain, cuts, at = [], [], [], 0
+        texts: list[str] = []
+        plain: list[tuple[int, int]] = []
+        cuts: list[int] = []
+        add_text = texts.append
+        add_plain = plain.append
+        add_cut = cuts.append
+        at = 0
         for seg in segments:
-            if not seg.text:
+            t = seg.text
+            if not t:
                 continue
+            nxt = at + len(t)
             if not seg.allow_special:
-                plain.append((at, at + len(seg.text)))
-            texts.append(seg.text)
-            at += len(seg.text)
-            cuts.append(at)
+                add_plain((at, nxt))
+            add_text(t)
+            at = nxt
+            add_cut(at)
         return "".join(texts), plain, cuts[:-1]
 
 
@@ -189,6 +199,7 @@ class Qwen4(Qwen):
     uses_template_source = False
     terse_block = True
     reasoning_close = "</think>"
+    reasoning_ban = "<think>"   # ban <think> for the rest of the turn so thinking cannot reopen
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
     effort_turn = ""
     marked_controls = MARKED

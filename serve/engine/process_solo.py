@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+import io
 import queue
 import threading
 import time
@@ -108,11 +109,13 @@ class EngineSolo:
                                              pin_session=pin_session, stamps=stamps)
             return
         self._start_read()
+        header = body_bytes = payload = None
         if text is not None:
-            body = text.text
+            hw = text.header_words()
+            body_bytes = text.utf8_bytes()
             clip = " clip=1" if text.clip else ""
-            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
-                       f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
+            header = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                      f"{len(body_bytes)}{hw}\n")
         else:
             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
                 f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
@@ -121,8 +124,19 @@ class EngineSolo:
         proc, wlock, lines = run.proc, run.wlock, run.lines
         try:
             with wlock:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
+                if body_bytes is not None:
+                    buf = getattr(proc.stdin, "buffer", None)
+                    if buf is not None and isinstance(buf, io.IOBase):
+                        proc.stdin.flush()
+                        buf.write(header.encode("utf-8"))
+                        buf.write(body_bytes)
+                        buf.flush()
+                    else:
+                        proc.stdin.write(header + text.text)
+                        proc.stdin.flush()
+                else:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
         except (OSError, ValueError, AttributeError):    # the pipe is gone: the engine died
             raise self._died() from None
         if stamps is not None:                            # the engine reads the prompt from here on

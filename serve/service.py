@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import inspect
 import threading
 import time
 from pathlib import Path
@@ -156,7 +155,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
         # when the engine starts reading the prompt; an engine that does not say has no queue of its own, so the
         # request is admitted when the server hands it over
-        stamps, takes_stamps = {}, "stamps" in inspect.signature(self.engine.generate).parameters
+        takes_stamps = self._engine_generate_caps()[0]
+        stamps = {}
         kv_refused = None                               # "admit" or "grow": the KV pool had no room for it
         with self.status_lock:
             self.status["queued"] += 1
@@ -211,13 +211,14 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         live.state = "prompt"
                     prompt, thought = ids, 0            # reasoning tokens so far
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
-                    soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
+                    soft_stops = self._engine_generate_caps()[1]
                     closed_early = False                # the thinking was already closed once
                     thinking_closed, reopen_closes = False, 0
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     notified = False                    # `on_taken` has run: the engine has a token
-                    watch = ThinkWatch()
+                    watch = ThinkWatch(ngram_n=self.thinking_loop_ngram,
+                                       ngram_repeats=self.thinking_loop_ngram_repeats)
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
@@ -421,6 +422,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     if not (live is not None and live.answer_now.is_set()):
                                         think_stagnated = watch.stagnated(piece, True, self.thinking_max_codeblocks)
                                         if not ((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)
+                                                or watch.ngram_reason
                                                 or think_stagnated):
                                             pending_pieces.append(piece)
                                             continue
@@ -483,11 +485,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if think_stagnated is None:
                                     think_stagnated = watch.stagnated(raw_piece, parser.state == "reasoning",
                                                                       self.thinking_max_codeblocks)
-                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
+                                if state0 == "reasoning" and parser.state != "reasoning":
+                                    watch.reset_ngram()
+                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)
+                                     or watch.ngram_reason or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
+                                    loop_reason = (watch.ngram_reason or think_stagnated
+                                                   or f"repeated one token {watch.run_n} times")
                                     watch.reset_fences()
+                                    watch.reset_ngram()
                                     break
                                 if reopen_force:
                                     if any(ev.kind in ("tool_start", "tool_call")

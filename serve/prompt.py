@@ -6,6 +6,8 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
+from itertools import accumulate, chain, pairwise
+
 from serve.engine.errors import KvRoomRefused, split_err
 
 
@@ -70,6 +72,9 @@ class PromptText:
         self.max_new: int | None = None   # the answer cap the engine settled on
         self.asked_max_new: int | None = None   # an explicit cap eligible for fitting, for the shortening log
         self._ids: list[int] | None = None
+        self._body_utf8: bytes | None = None
+        self._text_utf8: bytes | None = None
+        self._hw_cache: tuple[list, list, str] | None = None
 
     def ids(self) -> list[int]:
         if self._ids is None:
@@ -89,27 +94,66 @@ class PromptText:
     def __add__(self, other):
         return self.ids() + list(other)
 
-    def _byte_offsets(self, points) -> dict[int, int]:
+    def utf8_bytes(self) -> bytes:
+        """The full prompt text (`self.text`) encoded as UTF-8 bytes, computed at most once."""
+        if self._text_utf8 is None:
+            if self._body_utf8 is not None:
+                if self.tail:
+                    self._text_utf8 = self._body_utf8 + self.tail.encode("utf-8")
+                    self._body_utf8 = None
+                else:
+                    self._text_utf8 = self._body_utf8
+            else:
+                self._text_utf8 = self.text.encode("utf-8")
+        return self._text_utf8
+
+    def _byte_offsets(self, points, *, capture_utf8: bool = False) -> dict[int, int]:
         """Character offsets of the body (normalized like slice bounds) -> their byte offsets in the UTF-8 text."""
         body = self.body
         n = len(body)
-        norm = {p: p if 0 <= p <= n else (n if p > n else max(n + p, 0)) for p in points}
-        if body.isascii():
-            return norm
-        offsets: dict[int, int] = {}
-        pos = byte_off = 0
-        for p in sorted(set(norm.values())):
-            if p > pos:
-                byte_off += len(body[pos:p].encode("utf-8"))
-                pos = p
-            offsets[p] = byte_off
-        return {p: offsets[c] for p, c in norm.items()}
+        pts = points if isinstance(points, (list, tuple, set)) else list(points)
+        if not pts:
+            return {}
+        lo = min(pts)
+        hi = max(pts)
+        in_bounds = 0 <= lo and hi <= n
+        if in_bounds:
+            if body.isascii():
+                return {p: p for p in pts}
+            uniq = sorted(set(pts))
+        else:
+            norm = {p: p if 0 <= p <= n else (n if p > n else max(n + p, 0)) for p in pts}
+            if body.isascii():
+                return norm
+            uniq = sorted(set(norm.values()))
+        want_utf8 = capture_utf8 and self._body_utf8 is None and self._text_utf8 is None
+        if want_utf8:
+            if uniq[0] == 0:
+                bounds = [*uniq, n] if uniq[-1] < n else uniq
+                chunks = [body[s:e].encode() for s, e in pairwise(bounds)]
+                offsets = dict(zip(uniq, accumulate(map(len, chunks), initial=0)))
+            else:
+                bounds = [0, *uniq, n] if uniq[-1] < n else [0, *uniq]
+                chunks = [body[s:e].encode() for s, e in pairwise(bounds)]
+                offsets = dict(zip(uniq, accumulate(map(len, chunks))))
+            self._body_utf8 = b"".join(chunks)
+            del chunks
+        else:
+            offsets = {}
+            pos = byte_off = 0
+            for p in uniq:
+                if p > pos:
+                    sub = body[pos:p]
+                    byte_off += (p - pos) if sub.isascii() else len(sub.encode())
+                    pos = p
+                offsets[p] = byte_off
+        return offsets if in_bounds else {p: offsets[c] for p, c in norm.items()}
 
     def byte_spans(self) -> list[tuple[int, int]]:
         """The plain spans as byte offsets into the UTF-8 text."""
         if not self.plain:
             return []
-        at = self._byte_offsets(i for pair in self.plain for i in pair)
+        at = self._byte_offsets({i for pair in self.plain for i in pair})
         return [(at[a], at[b]) for a, b in self.plain]
 
     def byte_cuts(self) -> list[int]:
@@ -119,9 +163,31 @@ class PromptText:
 
     def header_words(self) -> str:
         """The ` plain=a:b,...` and ` cut=c,...` words of the engine's PROMPT and GENT lines (empty when none)."""
-        spans, cuts = self.byte_spans(), self.byte_cuts()
-        return ((" plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else "") +
-                (" cut=" + ",".join(map(str, cuts)) if cuts else ""))
+        plain = self.plain
+        cuts = self.cuts
+        if not plain and not cuts:
+            return ""
+        cached = self._hw_cache
+        if cached is not None and cached[0] == plain and cached[1] == cuts:
+            return cached[2]
+        if plain and cuts:
+            pts = set(cuts)
+            pts.update(chain.from_iterable(plain))
+            at = self._byte_offsets(pts, capture_utf8=True)
+            plain_part = " plain=" + ",".join(f"{at[a]}:{at[b]}" for a, b in plain)
+            cut_vals = [at[c] for c in cuts]
+            # Fast path when cuts is already strictly ascending (monotonic UTF-8 offsets preserve order)
+            if len(cut_vals) > 1 and any(a >= b for a, b in pairwise(cut_vals)):
+                cut_vals = sorted(set(cut_vals))
+            hw = plain_part + " cut=" + ",".join(map(str, cut_vals))
+        elif plain:
+            at = self._byte_offsets(set(chain.from_iterable(plain)), capture_utf8=True)
+            hw = " plain=" + ",".join(f"{at[a]}:{at[b]}" for a, b in plain)
+        else:
+            at = self._byte_offsets(cuts, capture_utf8=True)
+            hw = " cut=" + ",".join(map(str, sorted(set(at.values()))))
+        self._hw_cache = (list(plain), list(cuts), hw)
+        return hw
 
     def set_counted(self, n: int, max_new: int, ctx: int | None = None) -> None:
         self.n, self.max_new = n, max_new

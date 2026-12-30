@@ -1,5 +1,6 @@
 // tests/program/grammar_guard_drafts_test.cpp - grammar_guard_test cases: draft proposal and refinement, streaming unions and lazy-trigger redraws (CPU only).
 #include "grammar_guard_fixture.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 namespace grammar_guard_test {
 void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string& err) {
@@ -491,6 +492,55 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 2);
         CHECK(!d.allows(1) && d.allows(2) && !d.allows(3) && d.allows(4) && d.allows(5));
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
+    {   // Wide-copy grammar refinement + copy_tile rounding (64 legal, cut to 32, cut to 16, cut below 16 -> 0)
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        ToolForm tf;
+        tf.call_open = "<tool_call>\n";
+        tf.call_close = "</tool_call>";
+        tf.fn_open = "<function=";
+        tf.fn_mid = ">\n";
+        tf.fn_close = "</function>\n";
+        tf.param_open = "<parameter=";
+        tf.param_mid_text = ">\n";
+        tf.param_mid_value = ">\n";
+        tf.param_close = "\n</parameter>\n";
+        tf.text_end = "\n</parameter>";
+        tf.trigger = "<tool_call>";
+        set_tool_form(tf);
+        set_reply_form(ReplyForm());
+
+        // Vocab ids: 0..6 tool wrapper, 7 "code" (legal inside string param), 8 "</tool_call>" (illegal inside param body before </parameter>)
+        std::vector<std::string> vbytes = {
+            "<tool_call>", "\n", "<function=", "write_file", ">\n",
+            "<parameter=", "content", "code", "</tool_call>", ""
+        };
+        PackVocab wpv;
+        wpv.vocab = std::make_shared<const Vocab>(vbytes, std::vector<int32_t>{9});
+        const std::string write_tool =
+            R"({"kind":"tools","tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"],"additionalProperties":false}}}],"tool_choice":"auto"})";
+        Guard g(wpv);
+        std::string werr;
+        CHECK(g.begin(write_tool, nullptr, 0, werr) && g.on());
+        // Enter active <parameter=content>\n string body
+        const int32_t open[] = {0, 1, 2, 3, 4, 5, 6, 4};
+        CHECK(g.scan(open, 8, 0) == -1);
+
+        auto refine_wide = [&](int legal_prefix) -> int {
+            std::vector<int32_t> buf(63, 7);   // 63 drafts for a 64-row window
+            if (legal_prefix < 63) buf[(size_t) legal_prefix] = 9;   // EOS is illegal inside open parameter
+            const auto r = g.refine_drafts(buf.data(), 63, 63, false, false, false);
+            CHECK(r.kept == legal_prefix);
+            const int rows = r.kept < 63 ? basalt::spec::SuffixDrafter::copy_tile(r.kept + 1, 64) : 64;
+            return rows > 8 ? rows : 0;
+        };
+        CHECK(refine_wide(63) == 64);   // fully legal -> 64
+        CHECK(refine_wide(40) == 32);   // cut at 40 (41 rows) -> rounded down to 32
+        CHECK(refine_wide(23) == 16);   // cut at 23 (24 rows) -> rounded down to 16
+        CHECK(refine_wide(14) == 0);    // cut at 14 (15 rows) -> below 16 -> 0 (falls back to neural drafter)
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }

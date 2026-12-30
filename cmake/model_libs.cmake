@@ -189,6 +189,12 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  add_executable(qwen4exp_dflash2_dump_test
+      tests/models/qwen4exp/dflash2_dump_test.cpp
+      src/models/qwen4exp/decode/dflash2_dump.cpp)
+  target_include_directories(qwen4exp_dflash2_dump_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_dflash2_dump_test PRIVATE platform model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_dflash2_dump_test COMMAND qwen4exp_dflash2_dump_test)
   add_executable(qwen4exp_dflash2_proposal_test tests/models/qwen4exp/dflash2_proposal_test.cpp)
   target_include_directories(qwen4exp_dflash2_proposal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
   target_link_libraries(qwen4exp_dflash2_proposal_test PRIVATE warnings)

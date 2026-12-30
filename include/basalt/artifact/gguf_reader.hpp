@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <map>
@@ -511,15 +512,24 @@ struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
     std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the data file
     std::string data_path;             // the file the offsets index; empty: the path it is registered under
+    std::shared_ptr<const platform::OpenedFile> file;   // the open data file whose offsets were validated
 };
 
-inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
-    static std::map<std::string, std::shared_ptr<const VirtualGguf>> r;
+inline std::mutex& gguf_virtual_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+inline std::multimap<std::string, std::weak_ptr<const VirtualGguf>>& gguf_virtual_registry() {
+    static std::multimap<std::string, std::weak_ptr<const VirtualGguf>> r;
     return r;
 }
 
-inline void gguf_register_virtual(const std::string& path, std::shared_ptr<const VirtualGguf> v) {
-    gguf_virtual_registry()[path] = std::move(v);
+inline void gguf_register_virtual(const std::string& path, const std::shared_ptr<const VirtualGguf>& v) {
+    const std::lock_guard<std::mutex> lock(gguf_virtual_mutex());
+    auto& registry = gguf_virtual_registry();
+    std::erase_if(registry, [](const auto& entry) { return entry.second.expired(); });
+    registry.emplace(path, v);
 }
 
 class GgufFile {
@@ -544,6 +554,8 @@ public:
     uint64_t file_size() const { return size_; }
     uint64_t alignment() const { return alignment_; }
     const std::string& path() const { return path_; }
+    /// The pack part that backs a registered view's absolute tensor offsets.
+    const std::shared_ptr<const platform::OpenedFile>& file() const { return file_; }
     /// A view over a registered non-GGUF file (see VirtualGguf): tensor offsets are absolute, data_start() is 0.
     bool is_virtual() const { return virtual_; }
 
@@ -569,10 +581,18 @@ private:
         // A read-only view: the pages are the cache manager's or page cache's, demand faulted, and nothing here writes
         // to them.
         std::string why;
-        const auto& reg = gguf_virtual_registry();
-        const auto it = range_bytes_ ? reg.end() : reg.find(path_);
-        const bool is_virtual = it != reg.end();
-        auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
+        std::shared_ptr<const VirtualGguf> view;
+        if (!range_bytes_) {
+            const std::lock_guard<std::mutex> lock(gguf_virtual_mutex());
+            const auto& registry = gguf_virtual_registry();
+            // A temporary registration shadows an older pack only while its owner is alive.
+            auto [first, last] = registry.equal_range(path_);
+            while (last != first && !view) view = (--last)->second.lock();
+        }
+        const std::string& data_path = view && !view->data_path.empty() ? view->data_path : path_;
+        if (view) file_ = view->file;
+        auto m = file_ ? platform::MappedFile::open_ro_fd(file_->fd(), data_path, &why)
+                       : platform::MappedFile::open_ro(data_path, &why);
         if (!m) throw std::runtime_error(why);
         map_ = std::move(*m);
         base_ = map_.data();
@@ -584,10 +604,10 @@ private:
             parse();
             return;
         }
-        if (is_virtual) {
+        if (view) {
             virtual_ = true;
-            meta_ = it->second->meta;
-            tensors_ = it->second->tensors;
+            meta_ = view->meta;
+            tensors_ = view->tensors;
             version_ = 3;
             data_start_ = 0;
             alignment_ = 1;
@@ -658,6 +678,7 @@ private:
     uint64_t range_off_ = 0, range_bytes_ = 0;
     uint32_t version_ = 0;
     platform::MappedFile map_;
+    std::shared_ptr<const platform::OpenedFile> file_;
     bool virtual_ = false;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;

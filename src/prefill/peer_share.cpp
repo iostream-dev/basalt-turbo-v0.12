@@ -27,6 +27,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -38,6 +39,14 @@ namespace {
 constexpr int64_t kQuantRows = 2048;
 // Free device memory left untouched on the second card when allocating an on-demand FP32 reduction accumulator.
 constexpr uint64_t kReduceHeadroom = 32ull << 20;
+
+size_t sat_add(size_t a, size_t b) {
+    return b > std::numeric_limits<size_t>::max() - a ? std::numeric_limits<size_t>::max() : a + b;
+}
+
+size_t malloc_bytes_or_zero(size_t b) {
+    return b > 0 ? (size_t) core::cuda_malloc_bytes(b) : 0;
+}
 
 int64_t max_launches(const PeerShare::Dims& d) {
     // a launch closes at its rows, at its experts, or splits an expert: at most one launch more per expert
@@ -239,7 +248,9 @@ struct PeerShare::Impl {
             d_acc_bytes = 0;
         }
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + kReduceHeadroom) return false;
+        const size_t need_gran = malloc_bytes_or_zero(need);
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < sat_add(need_gran, (size_t) kReduceHeadroom))
+            return false;
         void* p = nullptr;
         if (cudaMalloc(&p, need) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -469,7 +480,8 @@ bool PeerShare::can_reduce(int n_tokens) const {
     if (m_->d_acc_bytes >= need) return true;
     const core::OnDevice od(m_->peer);
     size_t free_b = 0, total_b = 0;
-    return cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= need + kReduceHeadroom;
+    return cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+           free_b >= sat_add(malloc_bytes_or_zero(need), (size_t) kReduceHeadroom);
 }
 
 int PeerShare::stage_capacity() const { return m_ ? m_->d.stage_bufs * m_->d.launch_experts : 0; }

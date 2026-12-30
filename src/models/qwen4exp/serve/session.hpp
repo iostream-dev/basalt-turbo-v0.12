@@ -30,7 +30,8 @@ public:
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
     int prefill_alone_min_rows() const override { return kAloneMinRows; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
-    int64_t prefill_between_min_rows() const override {
+    int64_t prefill_between_min_rows() const override { return prefill_burst_rows(); }
+    int64_t prefill_burst_rows() const override {
         const int w = prefill_window_rows();
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
@@ -51,11 +52,14 @@ public:
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
+    int solo_copy_window() const override;
+    int solo_prompt_tail(int64_t rows) const override;
     int max_lookup_window() const override;
     int solo_series_rows(const SeriesHistory& h) const override;
     int window_limit(int64_t pos) const override;
     bool skip_draft_for_series(int rows) const override;
     int prompt_fold_window() const override;
+    bool fold_read_tail(const int32_t* tokens, int rows) override;
     int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
@@ -87,10 +91,15 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                   const ModelSession* const* idle = nullptr, int n_idle = 0) override {
+        return e_.slot_preempt_room_wanted(b_, positions, prompt_tokens, idle, n_idle);
+    }
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     std::string take_vram_line() override;
     size_t running_bytes() const override;
+    size_t fixed_running_bytes() const override { return running_bytes(); }
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
@@ -127,6 +136,7 @@ public:
                                              const basalt::model::PrefillCallbacks&) override;
 
     // the engine's facts
+    float default_relax() const override { return e_.o.relaxed_drafting; }
     basalt::model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     basalt::model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     ExpertCounts expert_counts() const override;

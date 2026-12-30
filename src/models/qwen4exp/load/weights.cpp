@@ -1,6 +1,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
@@ -59,6 +61,20 @@ int weights(Context& context) {
                                               basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
                                               mtp_bytes, err));
     const uint64_t head_bytes = head_form.bytes();
+    // Size the drafter's taps and the verifier together, regardless of the number of slots.
+    int dev = 0, major = 0;
+    const bool spec_linear_ok =
+        o.spec == basalt::kernels::kGlueMaxT || o.spec == basalt::kernels::kSegMaxT || o.spec == basalt::kernels::kDecMaxT;
+    const bool mtp_wide = !o.mtp.empty() && o.dflash2.empty() && o.dmtp.empty() &&
+                          basalt::core::exp_flag("mtp_wide_copy", 0) != 0;
+    if (o.serve && spec_linear_ok && ((!o.dflash2.empty() && o.dmtp.empty()) || mtp_wide) &&
+        o.kv_resident == 0 && o.kv_disk.empty() &&
+        o.suffix_draft > 0 && !multi_gpu && !tp_on && o.peer_device < 0 && o.peer_devices.empty() &&
+        g.n_embd == 2048 && g.n_layers == 40 && (g.n_expert == 256 || g.n_expert == 128) && K == 8 &&
+        basalt::core::exp_flag("df2_chain", 0) == 0 && basalt::core::exp_flag("df2_tree", 0) == 0 &&
+        cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 12)
+        o.linear_rows = 64;
     uint64_t df_bytes = 0;
     if (planned && !o.dflash2.empty() && o.spec >= 2) {
         basalt::core::Dflash2Config dc;

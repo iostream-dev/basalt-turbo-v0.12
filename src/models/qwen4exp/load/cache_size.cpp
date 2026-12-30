@@ -216,18 +216,19 @@ int cache_size(Context& context) {
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
-        const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
+        const int normal_rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
+                                                 (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
+        const int rows = std::max(normal_rows, o.linear_rows);
         o.window_rows = rows;
         // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
         // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)
-        if (o.batch <= 1 && rows < want) {
-            o.spec = rows;
+        if (o.batch <= 1 && normal_rows < want) {
+            o.spec = normal_rows;
             // the drafter loaded at the wider --spec: its draft row buffers follow the window, not the flag
-            if (context.mtp != nullptr) context.mtp->narrow_rows(rows);
+            if (context.mtp != nullptr) context.mtp->narrow_rows(normal_rows);
             // the peer split's price follows the narrowed window, so CUDA0 and the peer keep only what these rows use
             if (o.peer_device >= 1 && peer_moe_tail_ok()) {
-                basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, rows, gs_budget);
+                basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, normal_rows, gs_budget);
                 gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
             }
         }
@@ -250,8 +251,8 @@ int cache_size(Context& context) {
                                                    batch_windows && *context.df_on ? context.dflash2->ring_set_bytes() : 0,
                                                    basalt::core::vmm::granularity());
         }
-        if (rows < want)
-            basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
+        if (normal_rows < want)
+            basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", normal_rows, want);
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b;
         // page-locked host memory takes device memory for its mapping (pin_mapping_bytes), for what a server locks after
         // this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
@@ -297,6 +298,7 @@ int cache_size(Context& context) {
             pf.peer_exclusive = o.peer_exclusive;
             pf.peer_room = (uint64_t) peer_room_bytes;
             pf.resident_budget = o.resident_budget;
+            pf.prompt_lend_ram_bytes = prompt_lend_ram_bytes_from_mib(o.prompt_lend_ram_mib);
             basalt::platform::HostMemory hm;
             pf.ram_known = basalt::platform::host_available_memory(hm);
             const uint64_t ram_res = basalt::platform::ram_reserve();
@@ -306,22 +308,13 @@ int cache_size(Context& context) {
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
-                checkpoint_parts(g, ss, stages, bytes, parts);
-                if (tp_on) {
-                    bytes += basalt::core::conversation_checkpoint_bytes(context.tp->ss, g);
-                    basalt::core::ConversationStateSizes z;
-                    std::string ze;
-                    const bool known = basalt::core::conversation_session_sizes(g, context.tp->ss, z, ze);
-                    parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes
-                                        ? (uint64_t) z.gdn
-                                        : 0);
-                }
-                // the load reserves the solo chain's blocks before the RAM copy plans; the serve start tops the pool up to the
-                // slots' count after it, in running states of its own size (the first card's session with its head, on a
-                // layer split too), and those blocks are mapped too
+                checkpoint_parts(g, ss, stages, tp_on ? &context.tp->ss : nullptr, bytes, parts);
+                // the load reserves the solo chain's whole running-state blocks before the RAM copy plans; the serve
+                // start tops the pool up to the slots' count after it, and those blocks are mapped too
                 const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
-                pf.checkpoints = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0).pinned;
-                pf.checkpoint_topup = checkpoint_topup(pf.checkpoints, lb.checkpoint, limit, o.prompt_cache, o.batch);
+                const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0);
+                pf.checkpoints = cb.pinned;
+                pf.checkpoint_topup = checkpoint_topup(parts, cb.keep, bytes, limit, o.prompt_cache, o.batch);
             }
             const PinBytes pb_plan = pinned_after_cache(pf);
             la.pinned = pb_plan.total();

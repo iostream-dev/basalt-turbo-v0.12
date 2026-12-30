@@ -22,6 +22,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include "basalt/log.hpp"
 
 namespace cg = cooperative_groups;
@@ -116,6 +117,17 @@ template<int NJ, int M>
 struct RecSmem<NJ, M, true> : RecSmemCore<M> {
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
+
+// The output scratch starts after the cluster gate exchange, when the weights are dead.
+template<>
+struct RecSmem<8, 32, false> : RecSmemCore<32> {
+    union {
+        uint4 wab[2][32 * 8];
+        float oc[32][32];
+    };
+    float wsum[32][4];
+};
+static_assert(sizeof(RecSmem<8, 32>) <= 48 * 1024, "RecSmem<8, 32> fits 48 KiB");
 
 // The launch's value head `head` under the head map (gdn_window.hpp): gh the layer's value head, qh its key head, lq
 // the card's key head, nkl / nvl the card's key and value heads, cl the card's qkv channels.
@@ -494,12 +506,21 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const 
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
-template<int NJ>
+template<int NJ, bool Forward = false>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     auto& sm = *reinterpret_cast<RecSmem<NJ, 32>*>(dyn_smem);
     cg::cluster_group cl = cg::this_cluster();
-    rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    if constexpr (Forward) {
+        // A linear copy tile has no parent links or raw qkv copy; state_out carries the midpoint forward.
+        (void) T;
+        DecRecArgs rows = a;
+        rows.tree_parent = nullptr;
+        rows.qkv_out = nullptr;
+        rec_block<32, NJ, false>(rows, 32, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    } else {
+        rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    }
 }
 #endif  // !DM_REC_NO_CLUSTERS
 
@@ -831,8 +852,15 @@ static int mapped_heads(const DecRecArgs& a) {
     return a.nk * (a.h_v / a.h_k);
 }
 
-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 5120; }
+bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
 
+// launch(NJ) for a supported block width, NJ = n_embd / 256 as a constant
+template<class L> static void by_nj(int n_embd, L launch) {
+    if (n_embd == 5120) launch(std::integral_constant<int, 20>{});
+    else if (n_embd == 3072) launch(std::integral_constant<int, 12>{});
+    else if (n_embd == 2560) launch(std::integral_constant<int, 10>{});
+    else launch(std::integral_constant<int, 8>{});
+}
 // the kernel for a block width: NJ = n_embd / 256
 template<template<int, int> class K, int NJ, class L>
 static void by_rows(int max_t, L launch) {
@@ -840,11 +868,7 @@ static void by_rows(int max_t, L launch) {
     else launch(K<16, NJ>::f);
 }
 template<template<int, int> class K, class L>
-static void by_width(int n_embd, int max_t, L launch) {
-    if (n_embd == 5120) by_rows<K, 20>(max_t, launch);
-    else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
-    else by_rows<K, 10>(max_t, launch);
-}
+static void by_width(int n_embd, int max_t, L launch) { by_nj(n_embd, [&](auto nj) { by_rows<K, decltype(nj)::value>(max_t, launch); }); }
 static void check_gdn(cudaError_t status, const char* op) {
     if (status != cudaSuccess) { basalt::log::error("basalt", "%s: %s", op, cudaGetErrorString(status)); std::exit(1); }
 }
@@ -866,17 +890,18 @@ static bool pair_heads() {
     return sms >= 48 && sms < 96;
 }
 
-template<int NJ>
-static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
+template<int NJ, bool Forward = false>
+static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s,
+                          const char* op = "dec_gdn_rec") {
     constexpr size_t smem = sizeof(RecSmem<NJ, 32>);
     static thread_local int previous = -1;   // the opt-in is per device and kernel
     int dev;
-    check_gdn(cudaGetDevice(&dev), "dec_gdn_rec");
+    check_gdn(cudaGetDevice(&dev), op);
     if (dev != previous) {
-        check_gdn(cudaFuncSetAttribute(rec_tree32_kernel<NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), "dec_gdn_rec");
+        check_gdn(cudaFuncSetAttribute(rec_tree32_kernel<NJ, Forward>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), op);
         previous = dev;
     }
-    launch_pdl(rec_tree32_kernel<NJ>, grid, block, smem, s, a, n_tok);
+    launch_pdl(rec_tree32_kernel<NJ, Forward>, grid, block, smem, s, a, n_tok);
 }
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
@@ -887,9 +912,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > kSegMaxT) {
-        if (a.n_embd == 2048) launch_tree32<8>(a, n_tok, grid, block, s);
-        else if (a.n_embd == 2560) launch_tree32<10>(a, n_tok, grid, block, s);
-        else launch_tree32<20>(a, n_tok, grid, block, s);
+        by_nj(a.n_embd, [&](auto nj) { launch_tree32<decltype(nj)::value>(a, n_tok, grid, block, s); });
     } else if (a.n_embd == 5120 && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
         const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, a, n_tok); };
         if (a.tree_parent) by_rows<PairTreeK, 20>(n_tok, launch);
@@ -898,6 +921,36 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
     check_gdn(cudaGetLastError(), "dec_gdn_rec");
+}
+
+void dec_gdn_linear64(const DecRecArgs& source, float* midpoint, void* stream) {
+    if (!midpoint || source.n_embd != 2048 || source.tree_parent || source.nk || source.qkv_out ||
+        source.state_out || source.h_k <= 0 || source.h_v % source.h_k || mapped_heads(source) < 1) {
+        basalt::log::error("basalt", "dec_gdn_linear64: invalid arguments");
+        std::exit(1);
+    }
+    constexpr int rows = 32;
+    const auto s = static_cast<cudaStream_t>(stream);
+    DecRecArgs first = source;
+    first.state_out = midpoint;
+    first.early_trigger = false;
+    const dim3 grid((unsigned) (mapped_heads(first) * 4)), block(S);
+    launch_tree32<8, true>(first, rows, grid, block, s, "dec_gdn_linear64");
+    check_gdn(cudaGetLastError(), "dec_gdn_linear64");
+    DecRecArgs last = source;
+    last.state = midpoint;
+    last.qkv += (size_t) rows * source.C;
+    last.x += (size_t) rows * source.n_embd;
+    last.h += (size_t) rows * source.C;
+    last.z += (size_t) rows * source.h_v * S;
+    last.gate += (size_t) rows * source.h_v;
+    last.beta += (size_t) rows * source.h_v;
+    if (last.y) last.y += (size_t) rows * source.h_v * S;
+    if (last.y16) last.y16 += (size_t) rows * source.h_v * S;
+    last.yq = static_cast<unsigned char*>(source.yq) + (size_t) rows * source.h_v * (S / 32) * sizeof(Q81);
+    // State is read before the dependency wait. Order both calls on the stream.
+    PdlScope dependency(false);
+    dec_gdn_rec(last, rows, stream);
 }
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
@@ -920,12 +973,10 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     }
     const dim3 grid((unsigned) a.h_v, (unsigned) ((n_tok + 3) / 4));
     const cudaStream_t s = (cudaStream_t) stream;
-    const auto launch = [&](auto plain, auto added) {
-        launch_pdl(a.ab_add != nullptr ? added : plain, grid, dim3(128), 0, s, a, n_tok, gates);
-    };
-    if (a.n_embd == 5120) launch(gates_kernel<20, false>, gates_kernel<20, true>);
-    else if (a.n_embd == 2048) launch(gates_kernel<8, false>, gates_kernel<8, true>);
-    else launch(gates_kernel<10, false>, gates_kernel<10, true>);
+    by_nj(a.n_embd, [&](auto nj) {
+        constexpr int NJ = decltype(nj)::value;
+        launch_pdl(a.ab_add != nullptr ? gates_kernel<NJ, true> : gates_kernel<NJ, false>, grid, dim3(128), 0, s, a, n_tok, gates);
+    });
     check_gdn(cudaGetLastError(), "dec_gdn_gates");
 }
 

@@ -221,9 +221,11 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
     // block from opening.
     ban_think_ = (pv_.block_header >= 0 || pv_.think_open >= 0) && !rg.think;
-    call_names_ = rg.call_names;
+    if (call_names_ != rg.call_names) {
+        call_names_ = std::move(rg.call_names);
+        first_mask_.clear();
+    }
     must_call_ = rg.must_call;
-    first_mask_.clear();
     state_.after_header = n_prompt > 0 && prompt[n_prompt - 1] == pv_.block_header;
     has_grammar_ = (bool) rg.grammar;
     hold_calls_ = has_grammar_ && !tool_form().call_start.empty() && pv_.header_end >= 0 && !call_names_.empty();

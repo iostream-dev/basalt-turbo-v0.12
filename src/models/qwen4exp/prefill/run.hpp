@@ -28,6 +28,7 @@ using namespace detail;
 
 /// The two-pass QSA scorer's device counters (--exp qsa_two_pass_check=1), logged and zeroed at a prompt's end.
 void log_two_pass_counts(cudaStream_t cs);
+bool get_on_chunk_needs_rows(const Prefill* p);
 
 struct Prefill::Run {
     struct Chunk;
@@ -36,7 +37,7 @@ struct Prefill::Run {
     bool execute();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
-    int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : m.T, n - at); }
+    int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : max_chunk, n - at); }
     bool ple_gather(int64_t c0, int buf, std::string& e);
 
     Prefill& owner;
@@ -58,9 +59,11 @@ struct Prefill::Run {
     // the first stage embeds the tokens; a later one reads the previous stage's rows (handed on, or in its own buffers)
     const bool rows_in_place = owner.rows_in_place_;
     const bool first_stage = owner.hand_in_ == nullptr && !rows_in_place;
-    const bool single_chunk = first_stage ? n <= m.T : owner.single_chunk_;
-    // the first chunk may be shorter (head_chunk_); the rest are m.T long
-    const int64_t head = first_stage && n > m.T ? std::min(owner.head_chunk_, m.T) : 0;
+    // --exp tap_dump: cap chunk rows to df_rows_ (2048) so every prefill token lands in df_taps_ with zero truncation.
+    const int64_t max_chunk = (owner.capture_final_mixed() && owner.df_rows_ > 0) ? std::min(m.T, owner.df_rows_) : m.T;
+    const bool single_chunk = first_stage ? n <= max_chunk : owner.single_chunk_;
+    // the first chunk may be shorter (head_chunk_); the rest are max_chunk long
+    const int64_t head = first_stage && n > max_chunk ? std::min(owner.head_chunk_, max_chunk) : 0;
     const cudaStream_t cs = (cudaStream_t) m.cs;
     const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)
@@ -93,8 +96,13 @@ struct Prefill::Run::Chunk {
     i8::Epilogue out_epi() const { return m.tp_sync != nullptr ? i8::Epilogue::Store : i8::Epilogue::StoreBF16; }
     bool use_sparse_history(const core::QsaState& st, int64_t gdn_ahead, int stage_mode) const;
     bool stage_history(int64_t l);
+    bool needs_final_rows() const {
+        return owner.next_ != nullptr ||
+               (owner.on_chunk && owner.on_chunk_needs_rows && get_on_chunk_needs_rows(&owner));
+    }
+    bool skip_last_layer_tail(int64_t l) const;
     bool gdn(const core::LayerView& v);
-    bool qsa(const core::LayerView& v);
+    bool qsa(const core::LayerView& v, bool kv_only = false);
     bool moe(int64_t l, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                        const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);

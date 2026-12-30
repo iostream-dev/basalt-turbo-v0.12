@@ -2,6 +2,12 @@
 // kernel templates, with no kernel of its own in it, so a TU that includes it compiles only the kernels it names.  The kernels
 // are in dec_moe_kernels.cuh and dec_moe_peer.cuh, the launchers in dec_moe_host.cuh.
 #pragma once
+#if __has_include("basalt/kernels/host_wait.cuh")
+#include "basalt/kernels/host_wait.cuh"
+#define BASALT_DM_HAS_HOST_WAIT 1
+#else
+#define BASALT_DM_HAS_HOST_WAIT 0
+#endif
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"

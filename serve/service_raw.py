@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import inspect
 import threading
 import time
 from pathlib import Path
@@ -43,8 +42,8 @@ class ServiceRaw:
         counted_last = engine_last0
         path = getattr(self.request_ctx, "path", None) or "/v1/completions"
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
-        params = inspect.signature(self.engine.generate).parameters
-        stamps, takes_stamps = {}, "stamps" in params
+        takes_stamps, _, takes_pin_session = self._engine_generate_caps()
+        stamps = {}
         kv_refused = None
         emb = getattr(self.embeddings, "path", None)
         with self.status_lock:
@@ -112,7 +111,7 @@ class ServiceRaw:
                     if not takes_stamps:
                         stamps["admitted"] = st["started"]
                     more = {"stamps": stamps} if takes_stamps else {}
-                    if pin_session and "pin_session" in params:
+                    if pin_session and takes_pin_session:
                         more["pin_session"] = True
                     before = getattr(self.engine, "last", None)
                     if live is not None:

@@ -81,6 +81,29 @@ void last_look_dump(const char* why);
 
 enum class Flow { proceed, next, quit, error };
 
+enum class ParkRefusal : uint8_t { None = 0, Permanent = 1, HostRam = 2 };
+
+inline bool park_refusal_retryable(bool try_ram, basalt::core::AdmitCheck check) {
+    return try_ram && (check == basalt::core::AdmitCheck::BelowGuard || check == basalt::core::AdmitCheck::Short);
+}
+
+inline bool idle_park_refused_at(double idle_busy, double noted_busy, ParkRefusal refusal,
+                                 Clock::time_point refused_wall, Clock::time_point now, double retry_after_s) {
+    if (refusal == ParkRefusal::None || noted_busy != idle_busy) return false;
+    if (refusal != ParkRefusal::HostRam) return true;
+    if (refused_wall == Clock::time_point{} || retry_after_s <= 0.0) return false;
+    return std::chrono::duration<double>(now - refused_wall).count() < retry_after_s;
+}
+
+/// Whether a permanently unparkable idle conversation has endured enough sustained busy work since its first
+/// refusal in this idle spell to be dropped when the expert cache still wants VRAM back.
+inline bool idle_park_drop_due_at(double idle_busy, double noted_busy, ParkRefusal refusal,
+                                  double refused_busy, double now_busy, double drop_after_s) {
+    if (refusal != ParkRefusal::Permanent || noted_busy != idle_busy) return false;
+    if (refused_busy < 0.0 || drop_after_s <= 0.0) return false;
+    return now_busy - refused_busy >= drop_after_s;
+}
+
 struct SlotWin;
 
 // Below this much free VRAM a later allocation (a first-used window's buffers, the desktop, another program) can make
@@ -360,6 +383,8 @@ public:
     void trim_check_pool(bool strides_only = false);
     /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
     bool checks_read = false;
+    /// RAM a disk-tier read on a worker is filling: capture_admit counts it as taken.
+    uint64_t restore_reserved = 0;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
     /// (conv_cache::pool_checkpoints), set by the runtime once it knows that state's bytes (check_bytes).  Shorter
     /// conversations' checkpoints take their own bytes: the chains hold up to check_pool x check_bytes, and at most
@@ -449,8 +474,30 @@ public:
     }
     bool lookup_prompt_rows = false;
     bool lookup_full_series = false;
+    // Staged edit/quote/splice drafts for the next solo lookup_window (consumed once when hist size matches).
+    mutable std::vector<int32_t> solo_copy_{};
+    mutable size_t solo_copy_hist_ = 0;
+    mutable const basalt::spec::SuffixDrafter* solo_copy_src_ = nullptr;
+    void clear_solo_copy() const {
+        solo_copy_.clear();
+        solo_copy_hist_ = 0;
+        solo_copy_src_ = nullptr;
+    }
+    void stage_solo_copy(const basalt::spec::SuffixDrafter* src, const int32_t* tokens, int count) const {
+        if (src == nullptr || tokens == nullptr || count <= 0) { clear_solo_copy(); return; }
+        solo_copy_.assign(tokens, tokens + count);
+        solo_copy_hist_ = src->size();
+        solo_copy_src_ = src;
+    }
     int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
                       const int32_t* drafts, int count, bool fields = false) const {
+        if (!solo_copy_.empty() && solo_copy_src_ == &index) {
+            const int prepared = (int) solo_copy_.size();
+            const bool valid = solo_copy_hist_ == index.size() && prepared > 0 && prepared < rows;
+            if (valid) std::copy_n(solo_copy_.data(), prepared, out);
+            clear_solo_copy();
+            if (valid) return prepared;
+        }
         const auto bytes = [this](int32_t id) { return token_bytes(id); };
         int k = index.propose_series(generated, rows - 1, out, bytes,
                                      [this](std::string_view s) { return text_tokenizer.whole_id(s); }, lookup_prompt_rows);
@@ -524,6 +571,13 @@ public:
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};
     std::condition_variable in_cv{};
+    // Generation numbers count only requests. Prompt reads can remove control lines out of order.
+    static bool is_request_line(const std::string& line);
+    void stop_request();
+    void take_input(std::string& out);   // in_mu held
+    uint64_t requests_taken = 0;
+    bool request_active = false;
+    std::deque<uint64_t> pending_stops;
     std::deque<std::string> in_lines{};
     bool in_eof{};
     std::mutex ram_stop_mu{};
@@ -554,6 +608,9 @@ public:
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
+        ParkRefusal park_refusal = ParkRefusal::None;
+        Clock::time_point park_refused_wall{};
+        double park_refused_busy = -1.0; ///< busy clock when ParkRefusal::Permanent was first noted in this idle spell
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         uint64_t adapter = 0;          ///< the adapter `ids` were read with (0 for decode-only: prompt & checkpoints stay neutral)
         uint64_t decode_adapter = 0;   ///< active decode adapter when decode_only is true (0 otherwise)
@@ -594,8 +651,21 @@ public:
         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
+        int n_dr_neural = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+        bool hybrid = false;             // suffix extended an incomplete neural proposal; drawn_drafts no longer applies
+        int copy_rows = 0;               // pending prepared copy/edit/splice/series width (including anchor), cleared at accept
+        int copy_match = 0;              // verbatim suffix match behind copy_rows (0 for edit/splice/series)
+        bool copy_series = false;        // copy_rows came from a sampled numeric series proposal
+        bool copy_series_active = false; // current running window used copy_series (for partial-accept backoff)
+        bool copy_edit = false;          // copy_rows came from verbatim prompt edit/resume (exempt from wide_copy_backoff)
+        bool copy_wide_active = false;   // current running window used a non-edit wide copy (> max_window)
+        int series_backoff = 0;          // rounds to pause wide numeric series after a partial accept
+        int series_fail_streak = 0;      // consecutive early mismatches on copy_series
+        int wide_copy_backoff = 0;       // rounds to pause non-edit wide copies after an early mismatch
+        int wide_copy_fail_streak = 0;   // consecutive early mismatches on non-edit wide copies
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
+        basalt::spec::WideCopy wide_copy;   // how wide the request's copies go while it samples or a grammar holds it
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t solo_windows = 0;   ///< consecutive windows with no other active slot
@@ -625,6 +695,8 @@ public:
         std::vector<uint8_t> swap_state;
     };
     std::vector<BSlot> bs{};
+    /// The idle conversations the RAM tier keeps at least: an engine without batch slots parks its solo session's.
+    size_t park_slots() const { return std::max<size_t>(bs.size(), 1); }
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
@@ -658,6 +730,11 @@ public:
     int64_t dc_rounds_ = 0;
     DraftCost dcost{};       ///< a round's draft rows priced from the windows' calibrated cost model
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
+    /// Slot `b`'s copies count as sampled ones in the policy (SessionRequest::sampled_copies, for the batch windows).
+    bool sampled_copies(int b) const {
+        const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+        return !sp.greedy && sp.temperature > 0.0f;
+    }
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
@@ -686,6 +763,10 @@ public:
     // turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM, any idle
     // conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
+    static constexpr double kParkRetrySeconds = 15.0;
+    // Busy seconds a permanently unparkable idle conversation stays protected in VRAM after its first refusal
+    // before pool_yield may drop it while the expert cache remains short.
+    static constexpr double kDropRefusedAfterBusy = 60.0;
     static constexpr int kExpireCheckMs = 30000;   // how often a quiet engine looks for expired conversations
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
@@ -717,6 +798,9 @@ public:
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    ParkRefusal solo_park_refusal = ParkRefusal::None;
+    Clock::time_point solo_park_refused_wall{};
+    double solo_park_refused_busy = -1.0; ///< as BSlot::park_refused_busy
     Clock::time_point solo_idle_wall{};  ///< as BSlot::idle_wall
     /// Wall seconds idle conversation `b` (a batch slot, -1: the solo session's) has had no turn (idle_expiry.hpp).
     double idle_wall_s(int b) const { return idle_wall_seconds(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now()); }
@@ -763,6 +847,7 @@ public:
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};
     static constexpr int kAdmitHoldMs = 20;
+    int64_t burst_held = 0;   ///< prompt rows read since the last batch window (prompt_burst_whole)
     // a slot's conversation held in RAM (`hold_slot`) while its KV cells back the request that continues it, when the
     // two do not fit side by side; copy_from_slot restores from it
     struct SlotHeld {

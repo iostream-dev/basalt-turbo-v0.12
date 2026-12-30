@@ -4,6 +4,7 @@
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -191,6 +192,7 @@ Verifier::~Verifier() {
         tally_drop(tally_);
         cudaFree(tally_);
     }
+    if (route_done_) cudaFree(route_done_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
@@ -218,12 +220,13 @@ void Verifier::give_back() {
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    chain_state_ = nullptr;
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
     n_vocab_ = n_vocab;
     const basalt::kernels::QsaShapes s = shapes_of(g);
-    cap_ = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    cap_ = basalt::kernels::qsa_selection_capacity(s);
     max_blocks_ = max_cells / s.idx_block + 2;
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     // the GPU plan's words: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
@@ -252,13 +255,21 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
     xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
     sh_xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
+    if (N == 2048 && T >= (uint64_t) kSoloGraphCap)
+        chain_state_ = b.take<float>((uint64_t) g.ssm_state_size * HV * g.ssm_state_size + C * (g.ssm_d_conv - 1));
+    else
+        chain_state_ = nullptr;
     qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
     gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
     z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); gab_ = b.take<float>(2 * T * HV);
     qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
     kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
     idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
-    scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+    // The block scores are dead once the top-k has written sel_, and the head writes its logits after the last layer: one
+    // buffer holds both. The screened Q6_K head may leave a row's logits unwritten, so there the scores keep their own.
+    const bool scores_in_logits = tp_rank_ != 1 && !(head_on_ && head_form_.vproxy_bytes > 0);
+    if (!scores_in_logits) scores_ = b.take<float>(T * (uint64_t) max_blocks_);
+    sel_ = b.take<int32_t>(T * (uint64_t) cap_);
     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
     tail_snap_ = b.take<float>(nQ * TS);
@@ -281,7 +292,9 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
     sh_gate_ = b.take<float>(T * (uint64_t) g.ffn_width());
     sh_up_ = b.take<float>(T * (uint64_t) g.ffn_width()); sh_g_ = b.take<float>(T + 4);
-    if (tp_rank_ != 1) head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+    if (tp_rank_ != 1)
+        head_logits_ = b.take<float>(T * (uint64_t) (scores_in_logits ? std::max(n_vocab_, max_blocks_) : n_vocab_));
+    if (scores_in_logits) scores_ = head_logits_;
     if (head_on_ && head_form_.vproxy_bytes > 0) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
         head_from_d_ = b.take<int32_t>(4);
@@ -341,7 +354,7 @@ void Verifier::prepare_device() {
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo) {
+                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo, Dflash2Drafter* drafter) {
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
@@ -362,7 +375,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     max_t = plan_rows(g, ss.k, max_t);
     max_t_ = max_t;
     batch_seg_max_ = std::clamp(max_seg, 1, (int) basalt::kernels::kSegMaxT);
-    solo_max_t_ = std::clamp(max_solo, 1, (int) basalt::kernels::kVerifySegMaxT);
+    ordinary_solo_max_t_ = std::clamp(max_solo, 1, (int) basalt::kernels::kVerifySegMaxT);
+    solo_max_t_ = ordinary_solo_max_t_;
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
     if (max_t < 2 || max_t > basalt::kernels::kVerifyMaxT) {
@@ -401,10 +415,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t nG = (uint64_t) g.n_gdn_layers();
 
     // ---- mapped staging
+    const auto mapped = [&](size_t n, void** h, void** d, const char* name = nullptr, std::string* why = nullptr) {
+        bool pin_oom = false;
+        if (verify_detail::mapped(n, h, d, name, why, &pin_oom)) return true;
+        if (!pin_oom || !drafter) return false;
+        (void) cudaGetLastError();
+        if (!drafter->release_selector_pins()) return false;
+        if (why) why->clear();
+        return verify_detail::mapped(n, h, d, name, why);
+    };
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_, "step", &err) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, "pos", &err) &&
-              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
+              mapped((7 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
               mapped(64, (void**) &h_pend_, (void**) &m_pend_, "pend", &err) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_, "ple", &err) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_, "out", &err) &&
@@ -525,7 +548,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         mid_max_t_ = sms < 160 || basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape
                          ? basalt::kernels::kMidChainMaxT : 4;
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
-        mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
+        const bool a3b_single = basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape &&
+                                tp_sync_ == nullptr;
+        mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", a3b_single ? 1 : 0) != 0;
         // the mid chain's kernels for this stage's GDN projection types, loaded here: outside any capture, and only those
         for (int64_t l = lb_; l < le_; ++l) {
             if (is_qsa_layer(g, l)) continue;
@@ -606,7 +631,43 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tally_ = nullptr;
         }
     }
+    // without the counter the router and the plan stay two launches
+    if (all_resident_ && route_done_ == nullptr &&
+        (cudaMalloc((void**) &route_done_, sizeof(uint32_t)) != cudaSuccess ||
+         cudaMemset(route_done_, 0, sizeof(uint32_t)) != cudaSuccess)) {
+        cudaGetLastError();
+        if (route_done_) cudaFree(route_done_);
+        route_done_ = nullptr;
+    }
+    {
+        int sm_major = 0;
+        cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device_ >= 0 ? device_ : 0);
+        if (g.n_embd == 2048 && lb_ == 0 && le_ >= g.n_layers && peer_ == nullptr && xpeers_.empty() && tp_sync_ == nullptr) {
+            const bool copy_rows = wide_copies_ && sm_major >= 12 && max_t_ >= basalt::kernels::kDecMaxT &&
+                                   basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape;
+            int copy_cap = max_t_ >= basalt::kernels::kDecMaxT && g.n_expert_used == 8 ? basalt::kernels::kDecMaxT : ordinary_solo_max_t_;
+            if (copy_rows && max_t_ >= kSoloGraphCap && g.n_expert_used == 8 && chain_state_ != nullptr &&
+                g.n_layers == 40 && (g.n_expert == 256 || g.n_expert == 128) && g.ssm_state_size == 128 && g.ssm_d_conv == 4 && !gs_nk0_) {
+                bool tiled = true;
+                for (int64_t l = 0; l < g.n_layers; ++l) tiled = tiled && tile_type(l) == 40;
+                if (tiled) copy_cap = kSoloGraphCap;
+            }
+            const int want = (int) basalt::core::exp_flag("solo_max_t", copy_rows ? copy_cap : ordinary_solo_max_t_);
+            // Only linear copies have the extra 64-row fixed width; other requests keep ordinary solo limits.
+            if (copy_rows && want >= basalt::kernels::kDecMaxT) {
+                solo_max_t_ = (std::min)(copy_cap, want >= kSoloGraphCap ? kSoloGraphCap : (int) basalt::kernels::kDecMaxT);
+            } else {
+                solo_max_t_ = std::clamp(want, 1, (int) basalt::kernels::kVerifySegMaxT);
+            }
+            wide_copies_ = copy_rows && solo_max_t_ > ordinary_solo_max_t_;
+        } else {
+            wide_copies_ = false;
+        }
+    }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;
+    if (wide_copies_)
+        basalt::log::info("basalt verify", "linear copy window: up to %d rows (ordinary solo up to %d)",
+                          solo_max_t(), ordinary_solo_max_t());
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")

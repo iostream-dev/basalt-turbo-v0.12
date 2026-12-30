@@ -289,6 +289,16 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         o.resident_budget_given = true;
         break;
     }
+    case Flag::prompt_lend_ram_mib:
+        if (v.number > (INT64_MAX >> 20)) {
+            basalt::log::error("basalt", "--prompt-lend-ram-mib needs an integer within range");
+            return 2;
+        }
+        o.prompt_lend_ram_mib = v.number;
+        break;
+    case Flag::no_prompt_lend_ram:
+        o.prompt_lend_ram_mib = 0;
+        break;
     // the flags of several models that the common options hold: the table names the models that take each
     case Flag::kv: o.kv = text; break;
     case Flag::kv_resident: {

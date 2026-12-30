@@ -354,6 +354,17 @@ int Engine::serve() {
     warm_batch_graphs();
     warm_dflash2_commit();
     warm_prompt_path(static_cast<Session&>(*started.sessions[0]));
+    if (df_on) {
+        dflash2.arm_dumps(true);
+        if (dflash2.tap_dump_active()) {
+            sp.set_capture_final_mixed(true);
+            if (multi_gpu && !stages.empty()) stages.back()->sp.set_capture_final_mixed(true);
+            basalt::log::info("basalt serve", "tap_dump armed: prefill final output_hc capture enabled");
+        }
+    } else if (basalt::core::tap_dump_configured() || basalt::core::df2_parity_dump_configured()) {
+        basalt::log::warn("basalt serve",
+                          "tap_dump / df2_parity_dump requested but DFlash2 drafter is not active (requires --spec > 0 and a pack with dflash2)");
+    }
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
         init_repro_kv_budget();
         const int rc = batch_check(started);

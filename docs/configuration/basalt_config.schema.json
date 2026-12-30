@@ -138,6 +138,8 @@
     "reasoning-wrap-up": {"enum": ["model", "bare"], "description": "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."},
     "thinking-loop-tokens": {"type": ["string", "number"], "description": "End thinking when one token repeats this many times in a row; `0` turns it off."},
     "thinking-max-codeblocks": {"type": ["string", "number"], "description": "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."},
+    "thinking-loop-ngram": {"type": ["string", "number"], "description": "Token length of the rolling phrase-loop detector in thinking; `0` turns it off (e.g. `8`)."},
+    "thinking-loop-ngram-repeats": {"type": ["string", "number"], "description": "Non-overlapping repeats of an N-gram within 512 thinking tokens that end thinking."},
     "video-max-tokens": {"type": ["string", "number"], "description": "The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video)"},
     "answer-room": {"type": ["string", "integer"], "description": "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}
    }
@@ -254,6 +256,8 @@
     "resident-cpu-experts": {"type": "boolean", "description": "Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."},
     "resident-experts": {"type": "boolean", "description": "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short."},
     "resident-budget-gib": {"type": ["string", "number"], "description": "At most N GiB of experts in RAM, hottest first."},
+    "prompt-lend-ram-mib": {"type": ["string", "number"], "description": "cap RAM backing of GPU-resident prompt-lendable expert slots at N MiB (-1 = unbounded, the default; 0 = off: keep spilled experts and adaptive swap spares in RAM, refill lent slots from the file)"},
+    "no-prompt-lend-ram": {"type": "boolean", "description": "do not back GPU-resident prompt-lendable expert slots in RAM (same as --prompt-lend-ram-mib 0)"},
     "diag-batch-check": {"type": "boolean", "description": "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."},
     "diag-drafter-gpu": {"type": ["string", "number"], "description": "DeepSeek: the card the drafter runs on."},
     "diag-dump": {"type": ["string", "number"], "description": "DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's)."},

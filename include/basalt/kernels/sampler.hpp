@@ -89,6 +89,8 @@ struct SamplerParams {
     const float* q_p = nullptr;
     int q_n = 0;
     int n_drawn = 0;
+    float relax_p = 0.0f;
+    int32_t relax_special_from = 0;
 };
 
 // Rows of different requests can go in one wide-path call (`row_seeds`, `row_counters`) when each is a plain sampled row and
@@ -98,7 +100,7 @@ struct SamplerParams {
 inline bool sampler_rows_batchable(const SamplerParams& p) {
     return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f && p.logit_bias == nullptr &&
            p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 && p.drafts == nullptr && p.q_ids == nullptr &&
-           p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts && p.xtc_prob <= 0.0f && p.row_offsets == nullptr &&
+           p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts && p.xtc_prob <= 0.0f && p.relax_p <= 0.0f && p.row_offsets == nullptr &&
            p.row_seeds == nullptr && p.row_counters == nullptr;
 }
 inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {

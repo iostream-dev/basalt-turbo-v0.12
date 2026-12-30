@@ -172,6 +172,10 @@ struct Prefill::Impl {
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
+    // --exp tap_dump: final post-output_hc rows valid inside on_chunk (under TP, stashed at the start of region before r_widen)
+    const float* final_mixed_f32 = nullptr;
+    const uint16_t* final_mixed_bf16 = nullptr;
+    size_t final_scratch_off = 0;
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     basalt::kernels::KvHostPools stage;

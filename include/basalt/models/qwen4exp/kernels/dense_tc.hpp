@@ -69,14 +69,25 @@ void dense_sk_q8(DenseTcLayout layout, const void* w0, float* y0, int n_out0, co
                  const void* x_q8_1, int n_in, int ncols, void* stream);
 
 /// The window's activation rows (n_in floats each) quantized once to a per-token int8 plane kept for `key` (the q8_1
-/// buffer the W8A8 head names: i8p_head.hpp reads that plane).
+/// buffer the W8A8 head names: i8p_head.hpp reads that plane).  For ncols == 32 or 64 and n_in == 2048, also writes
+/// the permuted MMA view for w8a8_vhead_full inside the existing scratch buffer.
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream);
 /// The bytes of a row-scaled int8 plane of n_out rows of n_in.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);
-/// The plane w8a8_quantize last rounded for `key` (codes [ncols][n_in], then the column scales); it must hold ncols
-/// columns of n_in.  The check reads the last host-side call, a graph capture's for a captured quantize: a reader
-/// outside that graph rounds the plane again first.
+/// The plane w8a8_quantize allocated for `key` (codes [ncols][n_in], then the column scales); validates that `key` was
+/// quantized for `n_in` and `ncols` fits the scratch capacity (1..1024), so replayed CUDA Graphs with another last
+/// capture width do not trip a host-side ncols mismatch.
 const void* w8a8_act(const void* key, int n_in, int ncols);
+/// Whether w8a8_vhead_full / w8a8_vhead_full_slice covers this shape (n_in == 2048, n_rows > 0 and multiple of 128,
+/// ncols == 32 or 64) on the single-pass int8 tensor-core MMA tile (w8a8_vhead_mma<32|64>).
+bool w8a8_vhead_full_supported(int n_in, int n_rows, int ncols) noexcept;
+/// Single-pass full-vocabulary int8 head on tensor cores (w8a8_vhead_mma<32|64>) over i8p-packed bit planes
+/// (`planes`, n_out rows of n_in == 2048) for ncols == 32 or 64 columns quantized by w8a8_quantize for `x_key`.
+/// Bitwise identical to i8p_head (exact int32 dot + prefill/i8_gemm i8_value epilogue).
+void w8a8_vhead_full(const void* planes, int n_in, int n_out, const void* x_key, int ncols, float* y, void* stream);
+/// The same over the first `n_rows` rows (multiple of 128) of an `n_out`-row i8p plane (`y[t * ld_y + r]`).
+void w8a8_vhead_full_slice(const void* planes, int n_in, int n_out, int n_rows, const void* x_key, int ncols, float* y,
+                           int ld_y, void* stream);
 
 /// The 16-byte aligned `bytes` at w into L2 (bulk prefetches), as a kernel on the stream that lets the next kernel in
 /// at once and ends after the kernel before it.

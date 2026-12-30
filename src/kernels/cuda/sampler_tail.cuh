@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace basalt::kernels {
 namespace {
@@ -48,6 +49,81 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
     }
 }
 
+// Opt-in thinking-only relaxed acceptance helpers (default relax_p == 0.0f = OFF).
+template <class T, class = void>
+struct HasRelaxP : std::false_type {};
+template <class T>
+struct HasRelaxP<T, std::void_t<decltype(std::declval<const T&>().relax_p)>> : std::true_type {};
+
+template <class P>
+__host__ __device__ __forceinline__ float sampler_relax_p(const P& p) {
+    if constexpr (HasRelaxP<P>::value) return p.relax_p;
+    else return 0.0f;
+}
+
+template <class T, class = void>
+struct HasRelaxSpecialFrom : std::false_type {};
+template <class T>
+struct HasRelaxSpecialFrom<T, std::void_t<decltype(std::declval<const T&>().relax_special_from)>> : std::true_type {};
+
+template <class P>
+__host__ __device__ __forceinline__ int sampler_relax_special_from(const P& p) {
+    if constexpr (HasRelaxSpecialFrom<P>::value) return p.relax_special_from;
+    else return 0;
+}
+
+__host__ __device__ __forceinline__ bool sampler_relax_is_special(int tok, const SamplerParams& p) {
+    const int sf = sampler_relax_special_from(p);
+    return (p.think_close_id >= 0 && tok == p.think_close_id) || (sf > 0 && tok >= sf);
+}
+
+[[maybe_unused]] __host__ __device__ __forceinline__ bool sampler_finite(float x) {
+#ifdef __CUDA_ARCH__
+    return ::isfinite(x);
+#else
+    return std::isfinite(x);
+#endif
+}
+
+/// Opt-in thinking-only relaxed acceptance for sampled drafts (`temp > 0`):
+/// active ONLY when caller sets `p.relax_p > 0.0f` (strictly inside `<think>` with no grammar/mask/bias).
+/// Accepts draft `d` if:
+///   1) `p(d) >= relax_p` (probability threshold), OR
+///   2) Hibana top-2: `d` is top-1 or top-2 within `1.0` nat logit margin of top-1 and `keep_u * q(d) < e^{relax_p} * p(d)`.
+/// Never relaxes `</think>` or special/control tokens, and never overrides a `</think>` or special pick/top-1.
+template <class Prob>
+__device__ __forceinline__ bool relaxed_sample_keep(const int* ids, Prob prob, int n, const SamplerParams& p,
+                                                    int d, int pick, double pd, double qd, float keep_u) {
+    const float rp = sampler_relax_p(p);
+    if (!(rp > 0.0f) || p.allow_mask != nullptr || p.logit_bias != nullptr || n <= 0) return false;
+    if (d < 0 || sampler_relax_is_special(d, p)) return false;
+    if (sampler_relax_is_special(pick, p) || sampler_relax_is_special(ids[0], p)) return false;
+    if (pd >= (double) rp) return true;
+    if (qd > 0.0 && pd > 0.0 && (ids[0] == d || (n > 1 && ids[1] == d))) {
+        const double p0 = prob(0);
+        const double temp = p.temperature > 0.0f ? (double) p.temperature : 1.0;
+        if (p0 > 0.0 && ::log(p0 / pd) * temp <= 1.0 && (double) keep_u * qd < exp((double) rp) * pd)
+            return true;
+    }
+    return false;
+}
+
+/// Opt-in thinking-only relaxed acceptance for greedy drafts (`temp == 0`):
+/// active ONLY when caller sets `p.relax_p > 0.0f` inside `<think>` with no grammar/mask/bias.
+/// Accepts draft `d` only if `d` is top-1, or `d` is top-2 within `relax_p` nats of top-1.
+[[maybe_unused]] __host__ __device__ __forceinline__ bool relaxed_greedy_keep(int top1_id, float top1_logit,
+                                                                              int top2_id, float top2_logit,
+                                                                              int draft_id, const SamplerParams& p) {
+    const float rp = sampler_relax_p(p);
+    if (!(rp > 0.0f) || p.allow_mask != nullptr || p.logit_bias != nullptr) return false;
+    if (draft_id < 0 || sampler_relax_is_special(draft_id, p)) return false;
+    if (sampler_relax_is_special(top1_id, p)) return false;
+    if (draft_id == top1_id) return true;
+    if (draft_id == top2_id && top2_id >= 0 && sampler_finite(top1_logit) && sampler_finite(top2_logit))
+        return (top1_logit - top2_logit) <= rp;
+    return false;
+}
+
 /// Row t's token under a drawn draft (one thread, after the row's final distribution: prob(i) for ids[0 .. n), n > 0):
 /// the draft kept with probability min(1, p(d) / q(d)) on the keep stream, else the residual max(p - q, 0) drawn with the
 /// row's own uniform.  `pick`, the plain draw, stands when the residual has no mass left (only by rounding: an empty
@@ -68,6 +144,7 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
     const double qd = q_of(d);
     const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
     if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
+    if (relaxed_sample_keep(ids, prob, n, p, d, pick, pd, qd, keep)) return d;
     double mass = 0.0;
     for (int i = 0; i < n; ++i) mass += fmax(prob(i) - q_of(ids[i]), 0.0);
     if (!(mass > 0.0)) return pick;
@@ -117,6 +194,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
                 if ((float) scr[i] < thresh) { n_keep = i; break; }
         }
         n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        __syncwarp();
     }
     if (p.tfs_z > 0.0f && p.tfs_z < 1.0f && n_keep > 2) {
         softmax_into(n_keep);
@@ -133,6 +211,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
             }
         }
         n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        __syncwarp();
     }
     if (p.typical_p > 0.0f && p.typical_p < 1.0f && n_keep > 1) {
         softmax_into(n_keep);
@@ -167,6 +246,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
             n_keep = j;
         }
         n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        __syncwarp();
     }
     return n_keep;
 }
@@ -230,19 +310,25 @@ __device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const Samp
                 entropy -= q * ::log(q);
             }
         entropy = __shfl_sync(kFullMask, entropy, 0);
+        __syncwarp();
         const float normalized = (float) entropy / logf((float) n_keep);   // max_entropy = -log(1/n_keep)
         const float dyn = p.dyna_low + (p.dyna_high - p.dyna_low) * powf(normalized, p.dyna_exp);
         scale = 1.0f / fmaxf(dyn, 1e-6f);
     }
-    if (scale != 1.0f)
-        for (int i = 0; i < n_keep; ++i) x[i] *= scale;
+    if (scale != 1.0f) {
+        __syncwarp();
+        for (int i = lane; i < n_keep; i += 32) x[i] *= scale;
+        __syncwarp();
+    }
     if (p.smooth_factor > 0.0f) {
         const float h = x[0];
         const float kq = (3.0f - p.smooth_curve) * 0.5f, sq = (p.smooth_curve - 1.0f) * 0.5f;
-        for (int i = 0; i < n_keep; ++i) {
+        __syncwarp();
+        for (int i = lane; i < n_keep; i += 32) {
             const float d = x[i] - h;
             x[i] = -(kq * p.smooth_factor * d * d) + (sq * p.smooth_factor * d * d * d) + h;
         }
+        __syncwarp();
     }
 }
 
@@ -264,7 +350,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     if (p.top_p < 1.0f) {
         float mx = sel_logit[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, sel_logit[i]);
-        for (int i = lane; i < n_keep; ++i) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
         double sum = 0.0;
         if (lane == 0)

@@ -440,8 +440,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     const uint64_t ram_extra = (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) ? 0 : 1;
     uint64_t est_ram_bytes =
-        use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
-                        : ((uint64_t) homes_.ram + ram_extra) * one_each_ram;
+        homes_.ram == 0 ? 0
+        : use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
+                          : ((uint64_t) homes_.ram + ram_extra) * one_each_ram;
     uint64_t ram_floor = platform::effective_ram_reserve(hm, ram_reserve, true) + plan_extra + tier_extra +
                          (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
@@ -570,7 +571,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
-    if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (core::policy::look_half_life(s_.victim_half_life, homes_, frozen()) > 0) looks_.assign(stamp_.size(), 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
     int lo_prio = 0, hi_prio = 0;
@@ -602,7 +603,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
 
     // the CPU side: the file view, the per-layer formats, the pool
     if (homes_.file > 0) {
-        std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
+        auto mf = s_.fd >= 0 ? platform::MappedFile::open_ro_fd(s_.fd, s_.path, &err)
+                             : platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;
         file_ = std::move(*mf);
         platform::ram_guard_reclaim_view(file_.data(), file_.size());

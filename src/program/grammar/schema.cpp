@@ -3,6 +3,9 @@
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 
+#include <functional>
+#include <list>
+#include <mutex>
 #include <stdexcept>
 
 #include "schema_internal.hpp"
@@ -44,9 +47,43 @@ bool parallel_calls(const JsonValue& req) {
     const JsonValue* p = req.get("parallel");
     return !(p && p->is(Type::Bool) && !p->b);
 }
-}  // namespace
 
-RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err) {
+bool tool_form_equal(const ToolForm& a, const ToolForm& b) {
+    return a.call_open == b.call_open && a.call_close == b.call_close &&
+           a.fn_open == b.fn_open && a.fn_mid == b.fn_mid && a.fn_close == b.fn_close &&
+           a.fn_close_empty == b.fn_close_empty &&
+           a.param_open == b.param_open && a.param_mid_text == b.param_mid_text &&
+           a.param_mid_value == b.param_mid_value && a.param_close == b.param_close &&
+           a.param_close_text == b.param_close_text && a.param_sep == b.param_sep &&
+           a.text_end == b.text_end && a.text_never == b.text_never &&
+           a.call_join == b.call_join && a.call_join_end == b.call_join_end &&
+           a.call_head == b.call_head && a.call_start == b.call_start && a.call_note == b.call_note &&
+           a.calls_share_block == b.calls_share_block && a.trigger == b.trigger &&
+           a.trigger_pattern == b.trigger_pattern && a.json_args == b.json_args &&
+           a.sorted_args == b.sorted_args;
+}
+
+struct CachedGrammarEntry {
+    size_t hash = 0;
+    std::string json;
+    ToolForm tform;
+    std::string answer_header;
+    RequestGrammar result;
+};
+
+struct RequestGrammarCache {
+    static constexpr size_t kMaxEntries = 32;
+    static constexpr size_t kMaxJsonBytes = 4u << 20;
+    std::mutex mu;
+    std::list<CachedGrammarEntry> lru;
+};
+
+RequestGrammarCache& request_grammar_cache() {
+    static RequestGrammarCache cache;
+    return cache;
+}
+
+RequestGrammar compile_grammar_from_request(const std::string& grammar_json, std::string& err) {
     err.clear();
     RequestGrammar out;
     JsonValue req;
@@ -153,6 +190,44 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
     }
     if (gbnf.empty()) return out;
     out.grammar = Grammar::parse(gbnf, err);
+    return out;
+}
+
+}  // namespace
+
+RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err) {
+    err.clear();
+    const bool cacheable = grammar_json.size() <= RequestGrammarCache::kMaxJsonBytes;
+    const size_t h = cacheable ? std::hash<std::string>{}(grammar_json) : 0;
+    const ToolForm& tf = tool_form();
+    const std::string& ah = reply_form().answer_header;
+    if (cacheable) {
+        RequestGrammarCache& cache = request_grammar_cache();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        for (auto it = cache.lru.begin(); it != cache.lru.end(); ++it) {
+            if (it->hash == h && it->json == grammar_json && it->answer_header == ah &&
+                tool_form_equal(it->tform, tf)) {
+                if (it != cache.lru.begin()) cache.lru.splice(cache.lru.begin(), cache.lru, it);
+                return it->result;
+            }
+        }
+    }
+    const ToolForm tf_snap = cacheable ? tf : ToolForm{};
+    const std::string ah_snap = cacheable ? ah : std::string{};
+    RequestGrammar out = compile_grammar_from_request(grammar_json, err);
+    if (cacheable && err.empty()) {
+        RequestGrammarCache& cache = request_grammar_cache();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        for (auto it = cache.lru.begin(); it != cache.lru.end(); ++it) {
+            if (it->hash == h && it->json == grammar_json && it->answer_header == ah_snap &&
+                tool_form_equal(it->tform, tf_snap)) {
+                if (it != cache.lru.begin()) cache.lru.splice(cache.lru.begin(), cache.lru, it);
+                return out;
+            }
+        }
+        cache.lru.push_front({h, grammar_json, tf_snap, ah_snap, out});
+        while (cache.lru.size() > RequestGrammarCache::kMaxEntries) cache.lru.pop_back();
+    }
     return out;
 }
 

@@ -514,6 +514,19 @@ int guard_reclaim_cases() {
     report("handed to the guard, reading within the lead", given, !measured || given < 0.1);
     report("given back, the bytes read as written", -1.0, intact());
 
+    start_ram_guard(0);   // far above any lead: only the request gives it back
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    touch();
+    report("read again, far above the floor", resident(), !measured || resident() > 0.9);
+    ram_guard_reclaim_soon();
+    for (int i = 0; i < 60; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        given = resident();
+        if (measured && given < 0.1) break;
+    }
+    report("asked for soon, far above the floor", given, !measured || given < 0.1);
+    report("given back on request, the bytes read as written", -1.0, intact());
+
     ram_guard_reclaim_view(nullptr, 0);
     touch();
     for (int i = 0; i < 10; ++i) {

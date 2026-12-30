@@ -24,6 +24,13 @@ inline constexpr int64_t kSplitWindowMib = 96, kSplitDrafterMib = 1000, kSplitHe
 
 class LayerSplit final : public basalt::model::SplitHooks {
 public:
+    /// The dense weights are the same for every KV format and context in one dry run.
+    struct DenseBytes {
+        std::vector<uint64_t> layer;
+        uint64_t shared = 0, first = 0;
+        bool read(const basalt::core::PackFiles& pack, const std::vector<std::string>& shards, int64_t layers,
+                  const DenseI8& i8, const std::set<std::string>* skip);
+    };
     /// What the bytes are counted over, once the geometry is known.
     struct Open {
         const basalt::core::PackFiles* pack = nullptr;
@@ -42,6 +49,7 @@ public:
     std::function<std::string(size_t card)> part;
     /// The bytes the cut divides (split_spec), for the dry run.
     basalt::model::SplitSpec bytes(const basalt::model::GpuCards& c) const { return split_spec(c); }
+    basalt::model::SplitSpec bytes(const basalt::model::GpuCards& c, const DenseBytes& dense) const;
 
 protected:
     basalt::model::SplitSpec split_spec(const basalt::model::GpuCards& c) const override;

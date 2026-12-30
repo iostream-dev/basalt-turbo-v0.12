@@ -455,6 +455,21 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
 #include "native_mmvq_planes.cuh"
 
 namespace basalt::kernels {
+namespace {
+namespace i8pair_detail {
+// A compact two-matrix weight pair for gate and up products over the same activation rows.
+struct I8Pair {
+    const int8_t* gate;
+    const int8_t* up;
+    const float* gate_s;
+    const float* up_s;
+};
+__device__ __forceinline__ Q8Planes seg_planes(const I8Pair& pair, const SegArgs& a, int b) {
+    const bool g = b < a.end[0];
+    return {g ? pair.gate : pair.up, nullptr, g ? pair.gate_s : pair.up_s};
+}
+}  // namespace i8pair_detail
+}  // namespace
 
 void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                            void* stream, float softcap) {
@@ -489,6 +504,44 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
         xs[i] = static_cast<const Q81Block*>(seg.x[i]);
     }
     launch_q8p_chain(w, seg.row0, seg.n_out, xs, seg.y, seg.n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
+    launch_check();
+}
+
+// The small shared projections have only a few rows of activations. Use the same
+// integer products and four accumulation chains as a single column, with one grid
+// spanning one or two matrices via the compact I8Pair selector.
+void native_i8row_tiles(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (!mats || n < 1 || n > 2 || n_in <= 0 || n_in % 256 != 0 || ncols < 1 || ncols > 16 ||
+        ((uintptr_t) x_q8_1 & 15) != 0)
+        throw std::invalid_argument("native_i8row_tiles: invalid shape or unaligned input");
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    SegArgs a{};
+    int end = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int k = i < n ? i : n - 1;
+        const auto& v = mats[k];
+        if (i < n) {
+            validate_pointer(v.w);
+            validate_pointer(v.y);
+            if (v.n_out <= 0 || ((uintptr_t) v.w & 15) != 0)
+                throw std::invalid_argument("native_i8row_tiles: empty or unaligned matrix");
+            end += 1 + (v.n_out - 1) / 32;
+        }
+        a.end[i] = end;
+        a.row0[i] = 0;
+        a.n_out[i] = v.n_out;
+        a.x[i] = static_cast<const Q81Block*>(x_q8_1);
+        a.y[i] = v.y;
+    }
+    const auto* w0 = static_cast<const int8_t*>(mats[0].w);
+    const auto* w1 = static_cast<const int8_t*>(mats[n - 1].w);
+    const auto* s0 = reinterpret_cast<const float*>(w0 + std::size_t(mats[0].n_out) * n_in);
+    const auto* s1 = reinterpret_cast<const float*>(w1 + std::size_t(mats[n - 1].n_out) * n_in);
+    const i8pair_detail::I8Pair pair{w0, w1, s0, s1};
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (ncols <= 8) launch_q8p_chain_as<1, 1, 2, 1>(pair, a, end, n_in, ncols, s, 0.0f);
+    else launch_q8p_chain_as<2, 1, 2, 1>(pair, a, end, n_in, ncols, s, 0.0f);
     launch_check();
 }
 

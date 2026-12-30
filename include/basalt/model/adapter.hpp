@@ -91,6 +91,7 @@ enum class Status { Ok, NotImplemented, Error, Refused };
 struct Result {
     Status status = Status::Ok;
     std::string message;
+    bool host_pressure = false;
     bool ok() const { return status == Status::Ok; }
 };
 
@@ -232,6 +233,9 @@ public:
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
+    /// A read shorter than this goes whole while no slot beside it has run a window (prompt_burst_whole): short prompts that arrive
+    /// together are read one after another and their replies start together. 0: the rules above alone decide.
+    virtual int64_t prefill_burst_rows() const { return 0; }
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
@@ -353,6 +357,10 @@ public:
     virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows of a neural draft window, including the anchor. One when drafting is off.
     virtual int max_window() const { return 1; }
+    /// Solo capacity for a verified copy. Neural drafts and batched requests keep max_window().
+    virtual int solo_copy_window() const { return max_window(); }
+    /// Number of final text rows, including the last input token, to fold into the first decode window.
+    virtual int solo_prompt_tail(int64_t) const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
     /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
@@ -380,6 +388,9 @@ public:
     /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
     virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
+    /// Accept a final, incomplete read as forced rows of the first reply window. A model that needs the
+    /// prompt tokens for its drafter records them here, just as on the separate read.
+    virtual bool fold_read_tail(const int32_t*, int) { return false; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
     /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
@@ -449,6 +460,8 @@ public:
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) { (void) row0; (void) n; (void) picks; (void) top; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
     /// The logits of row `row` of the last decoded window (n_vocab floats).
     virtual Result copy_logits(int row, float* out) { (void) row; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
+    /// Opt-in default relaxed-drafting threshold (0 = exact).
+    virtual float default_relax() const { return 0.0f; }
     /// low: the VRAM the session can give back goes back to the driver; else it is taken again. The slots it holds now,
     /// left at -1 by a session with no cache to lend (it answers ok and SLEEP goes on to the driver). Without this the
     /// model cannot sleep.
@@ -462,6 +475,9 @@ public:
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
+    /// Exact bytes at every position, measurable before the destination has KV backing. Zero requests a per-position
+    /// running_state probe. Actual restores still require the destination regions to be backed.
+    virtual size_t fixed_running_bytes() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s) { (void) pos; (void) save; (void) s; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.
@@ -573,6 +589,15 @@ public:
     /// when none. Without them the read borrows from the experts (and gives them back after it), so while it is above 0
     /// idle conversations leave VRAM before the read starts, as for kv_room_wanted.
     virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
+    /// The device bytes a cold prompt of `prompt_tokens` tokens (backing up to `positions` positions; 0 when called
+    /// right before a read) needs to reclaim from unripe idle conversations (`idle[0..n_idle)`) before the prompt
+    /// starts, to avoid shrinking the prompt chunk, collapsing the expert cache, or falling back to decode windows;
+    /// 0 when the prompt runs cleanly beside them (preserving their idle grace).
+    virtual uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                           const ModelSession* const* idle = nullptr, int n_idle = 0) {
+        (void) positions; (void) prompt_tokens; (void) idle; (void) n_idle;
+        return 0;
+    }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below

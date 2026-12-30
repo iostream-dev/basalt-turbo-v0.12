@@ -89,6 +89,28 @@ void Prefill::set_tp_ple_share(TpPleShare* share) {
     impl_->tp_ple = share;
 }
 
+const float* Prefill::final_mixed_f32() const {
+    if (!impl_) return nullptr;
+    return impl_->tp_sync != nullptr ? impl_->final_mixed_f32 : impl_->mixed;
+}
+
+const uint16_t* Prefill::final_mixed_bf16() const {
+    if (!impl_) return nullptr;
+    return impl_->tp_sync != nullptr ? impl_->final_mixed_bf16 : impl_->mixed_bf;
+}
+
+void* Prefill::scratch_region() const {
+    if (!impl_ || impl_->region == nullptr) return nullptr;
+    const size_t off = impl_->tp_sync != nullptr ? impl_->final_scratch_off : 0u;
+    return off < impl_->region_bytes ? static_cast<void*>(impl_->region + off) : nullptr;
+}
+
+size_t Prefill::scratch_region_bytes() const {
+    if (!impl_ || impl_->region == nullptr) return 0;
+    const size_t off = impl_->tp_sync != nullptr ? impl_->final_scratch_off : 0u;
+    return off < impl_->region_bytes ? (size_t) (impl_->region_bytes - off) : 0u;
+}
+
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
                    core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
                    void* stream, std::string& err, void* borrow, uint64_t borrow_bytes) {

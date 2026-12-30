@@ -566,6 +566,8 @@ def place_late_system(messages: list[dict], keep: bool) -> list[dict]:
     """System messages after the first keep their role where the model's template takes a system turn anywhere (`keep`,
     Dialect.late_system). Else, and for one that holds pictures, they become user messages in place: merging them into
     the first would change the prompt start and lose the cache."""
+    if not any(m.get("role") == "system" and not (keep and isinstance(m.get("content"), str)) for m in messages[1:]):
+        return messages
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 and not (keep and isinstance(m.get("content"), str))
             else m for i, m in enumerate(messages)]
 
@@ -681,6 +683,9 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
             call.pop("_call_id", None)
 
 
+_JSON_DECODE = json.JSONDecoder().decode
+
+
 def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     """Validate a tool call's function name and normalize non-dict arguments for Jinja templates."""
     fn = call["function"]
@@ -699,6 +704,7 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs). `late_system`: the template takes
     a system turn after the first message (place_late_system)."""
     messages = []
+    json_decode = _JSON_DECODE
     for m in _object_list(req.get("messages"), "messages"):
         role = m.get("role")
         if not isinstance(role, str) or not role:
@@ -720,17 +726,26 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
+                name = fn.get("name")
+                if not isinstance(name, str) or not name:
+                    raise ValueError("each tool call must have a string name")
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template needs a mapping
                     # a call the model left unparsable (cut off, unescaped) is history like any other: it goes to
                     # the template as written, beside the client's error result, so the model sees what it sent
-                    try:
-                        args = json.loads(args) if args.strip() else {}
-                    except json.JSONDecodeError:
-                        pass
-                calls.append(_checked_tool_call(
-                    {"function": {"name": fn.get("name"), "arguments": args}, "_call_id": c.get("id")},
-                    "each tool call"))
+                    s = args.strip()
+                    if s:
+                        try:
+                            args = json_decode(s)
+                        except json.JSONDecodeError:
+                            pass
+                    else:
+                        args = {}
+                if args is None:
+                    args = {}
+                elif not isinstance(args, dict):
+                    args = {"arguments": args}
+                calls.append({"function": {"name": name, "arguments": args}, "_call_id": c.get("id")})
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)

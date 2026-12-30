@@ -11,6 +11,7 @@
 #include <chrono>
 #include <filesystem>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -47,12 +48,14 @@ uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t n) {
     return h;
 }
 
-uint64_t table_fingerprint(const std::string& path, uint64_t fsize, uint64_t offset, uint64_t bytes) {
+uint64_t table_fingerprint(const std::string& path, const std::string& identity, uint64_t fsize,
+                           uint64_t offset, uint64_t bytes) {
     std::error_code ec;
     const auto canon = std::filesystem::weakly_canonical(path, ec);
     const std::string p = ec ? path : canon.string();
     uint64_t h = 14695981039346656037ull;
     h = fnv1a_bytes(h, p.data(), p.size());
+    h = fnv1a_bytes(h, identity.data(), identity.size());
     h = fnv1a_bytes(h, &fsize, sizeof(fsize));
     h = fnv1a_bytes(h, &offset, sizeof(offset));
     h = fnv1a_bytes(h, &bytes, sizeof(bytes));
@@ -62,17 +65,18 @@ uint64_t table_fingerprint(const std::string& path, uint64_t fsize, uint64_t off
 }  // namespace
 
 bool RamTable::open(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                    std::string& err, bool defer_attach) {
-    return open_shared(path, offset, bytes, part, plan, SharedRamRegion::env_group(), err, defer_attach);
+                    std::string& err, bool defer_attach, std::shared_ptr<const platform::OpenedFile> file) {
+    return open_shared(path, offset, bytes, part, plan, SharedRamRegion::env_group(), err, defer_attach, std::move(file));
 }
 
 bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                           const std::string& share_group, std::string& err, bool defer_attach) {
+                           const std::string& share_group, std::string& err, bool defer_attach,
+                           std::shared_ptr<const platform::OpenedFile> file) {
     close();
     err.clear();
     if (bytes == 0) return true;
-    uint64_t fsize = 0;
-    if (!platform::file_size(path, fsize) || offset > fsize || bytes > fsize - offset) {
+    uint64_t fsize = file ? file->size() : 0;
+    if ((!file && !platform::file_size(path, fsize)) || offset > fsize || bytes > fsize - offset) {
         err = std::string(part) + " range exceeds " + path;
         return false;
     }
@@ -80,9 +84,10 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
     const auto t0 = std::chrono::steady_clock::now();
     const double gib = (double) bytes / 1073741824.0;
 
-    if (!share_group.empty()) {
+    std::string identity;
+    if (!share_group.empty() && (!file || file->identity(identity))) {
         const std::string key =
-            SharedRamRegion::make_key(share_group, "rt", table_fingerprint(path, fsize, offset, bytes));
+            SharedRamRegion::make_key(share_group, "rt", table_fingerprint(path, identity, fsize, offset, bytes));
         if (shared_.open(key, bytes, part, defer_attach)) {
             data_ = shared_.data();
             bytes_ = bytes;
@@ -106,7 +111,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
                 attached_ = false;
 
                 LoadItem it;
-                it.file = plan.file(path);
+                it.file = plan.file(path, file);
                 it.off = offset;
                 it.bytes = bytes;
                 it.host = data_;
@@ -128,6 +133,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
                 pending_path_ = path;
                 pending_part_ = part;
                 pending_offset_ = offset;
+                pending_file_ = file;
                 return true;
             }
             attached_ = true;
@@ -171,7 +177,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
                               held_how.c_str());
     }
     LoadItem it;
-    it.file = plan.file(path);
+    it.file = plan.file(path, file);
     it.off = offset;
     it.bytes = bytes;
     it.host = data_;
@@ -193,6 +199,7 @@ bool RamTable::await_ready(std::string& err) {
         pending_path_.clear();
         pending_part_.clear();
         pending_offset_ = 0;
+        pending_file_.reset();
         return true;
     }
     // The owner never published its bytes: fall back to a private copy, read synchronously now (the
@@ -201,7 +208,7 @@ bool RamTable::await_ready(std::string& err) {
     // open_shared closes this mapping and clears the pending fields. Keep the label alive through run().
     const std::string path = pending_path_, part = pending_part_;
     LoadPlan retry;
-    if (!open_shared(path, pending_offset_, bytes_, part.c_str(), retry, {}, err)) return false;
+    if (!open_shared(path, pending_offset_, bytes_, part.c_str(), retry, {}, err, false, pending_file_)) return false;
     Loader loader;
     if (loader.run(retry, err)) return true;
     close();
@@ -215,6 +222,7 @@ void RamTable::close() {
     pending_path_.clear();
     pending_part_.clear();
     pending_offset_ = 0;
+    pending_file_.reset();
     if (mapping_base_ != nullptr) platform::free_region(mapping_base_, mapping_bytes_);
     data_ = nullptr;
     bytes_ = 0;

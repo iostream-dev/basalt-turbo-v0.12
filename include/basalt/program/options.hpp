@@ -48,6 +48,10 @@ struct CommonOptions {
     /// not hold that the expert profile ranks hottest are copied into RAM, the rest are read from the files in place
     /// (the GGUF shards when the model file has no experts section).  0 = the whole complement (--resident-experts).
     uint64_t resident_budget = 0;
+    /// `--prompt-lend-ram-mib N` / `--no-prompt-lend-ram`: RAM cap (in MiB) for backing GPU-resident
+    /// prompt-lendable expert slots in the resident complement (-1 = unbounded / stock behavior; 0 = disabled,
+    /// keeping spilled experts and adaptive swap spares in RAM; > 0 = cap lend backing to N MiB).
+    int64_t prompt_lend_ram_mib = model::flag_default::prompt_lend_ram_mib;
     /// Slots of VRAM-resident experts.  **0 = off, and off is the default.**  Switching the cache on moves work off the
     /// CPU pool (the model's hit kernel).
     int expert_cache = model::flag_default::expert_cache;

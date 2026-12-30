@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import inspect
 import threading
 import time
 
@@ -199,6 +200,19 @@ class ServiceCore:
     _effort_probe = None                                # (template, dialect, effort) -> effort_tiers()'s answer
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
+    _gen_caps_cache = None                              # (generate callable identity, (takes_stamps, soft_stops, takes_pin_session))
+
+    def _engine_generate_caps(self) -> tuple[bool, bool, bool]:
+        """Cached capability flags from `inspect.signature(self.engine.generate).parameters`."""
+        gen = self.engine.generate
+        key = getattr(gen, "__func__", gen)
+        cached = self._gen_caps_cache
+        if cached is not None and cached[0] is key:
+            return cached[1]
+        params = inspect.signature(gen).parameters
+        caps = ("stamps" in params, "stop_soon" in params, "pin_session" in params)
+        self._gen_caps_cache = (key, caps)
+        return caps
 
     def model_entry(self) -> dict:
         """This model's row in /v1/models: the OpenAI model object, plus what clients read from it — the context as
@@ -392,6 +406,8 @@ class ServiceCore:
         self.terse = False                               # Qwen4: append the Sharp terse block when a request sets no terse switch
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
+        self.thinking_loop_ngram = 0                     # N-token phrase length for rolling thinking-loop detection (0: off)
+        self.thinking_loop_ngram_repeats = 4             # non-overlapping repeats of an N-gram within 512 thinking tokens before ending it
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None

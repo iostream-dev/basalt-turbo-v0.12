@@ -169,8 +169,7 @@ struct ExpertTierSpec {
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
 // host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
-// never waits for good. The fence matters: what the host wrote before the word must be visible to the work queued
-// behind it.
+// never waits for good. The release publishes the rows to the waiting kernel.
 struct JoinWord {
     uint32_t* word = nullptr;
     uint32_t value = 0;
@@ -178,8 +177,7 @@ struct JoinWord {
     ~JoinWord() { raise(); }
     void raise() {
         if (!armed) return;
-        std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
-        *(volatile uint32_t*) word = value;
+        std::atomic_ref<uint32_t>(*word).store(value, std::memory_order_release);
         armed = false;
     }
 };
@@ -592,11 +590,14 @@ private:
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
-                  bool later = false);
+                  bool later = false, uint64_t recent_span = 0);
+    bool vram_by_use() const { return s_.victim_half_life > 0; }
+    const uint16_t* ram_looks(size_t base) const { return !looks_.empty() ? &looks_[base] : nullptr; }
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
-    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0) const;
+    /// A nonzero recent_span protects slots used within that many layer lookups.
+    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
@@ -673,7 +674,7 @@ private:
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
-    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
+    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decayed lookup counts shared by RAM and VRAM
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending {

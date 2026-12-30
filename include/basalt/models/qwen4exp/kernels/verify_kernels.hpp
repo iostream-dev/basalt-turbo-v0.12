@@ -174,11 +174,12 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
                    uint32_t* tally = nullptr);
-/// wait_flag_ge that also returns when *skip == value (device memory).
+/// wait_flag_ge with the abort word (its wait has an end) that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
-/// copy_i32_from_mapped unless *skip == value.
-void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
-                                 void* stream);
+/// The host's expert plan (counts, blob pointers, rows) into device memory, unless *skip == value (`skip` may be null). Once a
+/// bounded wait has given up, zeros: no groups, so nothing follows a pointer the host had not finished writing.
+void copy_plan_from_mapped(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
+                           void* stream);
 /// copy_from_mapped, or zeros when *skip == value (n a multiple of 4, 16-byte aligned).
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream);
@@ -230,5 +231,9 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
+
+/// Stage the two selector rows of each new token in the draft vocabulary ring.
+void stage_selector(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int n, int rank,
+                    const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ, void* stream);
 
 }  // namespace basalt::kernels

@@ -5,6 +5,8 @@
 // its bytes are there only after finish(); page-locked and ordinary host bytes, the bounce buffer, a save that does not
 // fit the spare and one that follows another all end with the same bytes.
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -75,13 +77,24 @@ int main() {
     d.fill(1);
     const std::vector<uint8_t> original = d.read();
 
-    // pooled blocks, page-locked when the driver allows it
+    // pooled blocks: page-locked on unbounded hosts when the driver allows it; pageable on bounded-registration hosts
     check(CheckpointBytes::allocator_type::reserve(total, 3, &kCheckpointPin), "three blocks reserved");
-    const bool locked = CheckpointBytes::allocator_type::locked_bytes() >= 3 * total;
-    std::printf("pinned pool: %s\n", locked ? "locked" : "ordinary memory (the driver refused)");
+    const size_t pool_reserved = CheckpointBytes::allocator_type::reserved_bytes();
+    const size_t pool_locked_bytes = CheckpointBytes::allocator_type::locked_bytes();
+    const bool all_locked = pool_reserved > 0 && pool_locked_bytes >= pool_reserved;
+    if constexpr (basalt::platform::kBoundHostRegistration)
+        check(pool_locked_bytes == 0, "bounded-registration hosts keep pooled blocks pageable");
+    const char* pool_kind = pool_locked_bytes == 0 ? "pageable"
+                          : all_locked             ? "locked"
+                                                   : "partially locked";
+    std::printf("pinned pool: %s\n", pool_kind);
     CheckpointBytes a, b, c;
     a.resize(total); b.resize(total); c.resize(total);
-    check(!locked || (host_range_pinned(a.data()) && host_range_pinned(c.data())), "a pooled block is page-locked");
+    const bool a_pinned = host_range_pinned(a.data());
+    const bool b_pinned = host_range_pinned(b.data());
+    const bool c_pinned = host_range_pinned(c.data());
+    check(!all_locked || (a_pinned && b_pinned && c_pinned), "all pooled blocks are page-locked when pool is fully locked");
+    check(pool_locked_bytes != 0 || (!a_pinned && !b_pinned && !c_pinned), "pooled blocks are pageable when pool is unlocked");
     check(!host_range_pinned(std::vector<uint8_t>(16).data()), "an ordinary vector is not");
 
     {   // copy out: bitwise equal to the device bytes; copy in: the device state returns bitwise after being destroyed
@@ -92,23 +105,52 @@ int main() {
         cuda_check(cudaDeviceSynchronize());
         check(d.read() == original, "copy in restores the device state bitwise");
     }
+    {
+        std::vector<uint8_t> fresh(total);
+        check(checkpoint_copy_out({{fresh.data(), d.regions()}}, nullptr, err) && fresh == original,
+              "copy out to ordinary memory is bitwise the device state");
+    }
     {   // a missing buffer is refused
         check(!checkpoint_copy_out({{a.data(), {{nullptr, 8}}}}, nullptr, err) && !err.empty(), "a region without a buffer is refused");
     }
+
+    check(CheckpointDeferral::bounce_bytes_for(total, true) == CheckpointDeferral::kBounceBytes,
+          "fully locked pool keeps floor bounce size");
+    check(CheckpointDeferral::bounce_bytes_for(CheckpointDeferral::kBounceBytes / 2, false) == CheckpointDeferral::kBounceBytes,
+          "small pageable checkpoint clamps bounce size to floor");
+    check(CheckpointDeferral::bounce_bytes_for(total, false) == std::min(total, CheckpointDeferral::kMaxBounceBytes),
+          "pageable or mixed pool sizes bounce up to checkpoint size");
+    check(CheckpointDeferral::bounce_bytes_for(CheckpointDeferral::kMaxBounceBytes * 2, false) ==
+              CheckpointDeferral::kMaxBounceBytes,
+          "oversized pageable checkpoint caps bounce size");
 
     cudaStream_t work = nullptr;
     cuda_check(cudaStreamCreate(&work));
     CheckpointDeferral deferral;
     check(deferral.reserve(total, err), "reserve the spare");
+    const bool pool_has_pageable =
+        basalt::platform::kBoundHostRegistration || (pool_reserved > 0 && pool_locked_bytes < pool_reserved);
+    const size_t expected_bounce = CheckpointDeferral::bounce_bytes_for(total, !pool_has_pageable);
+    check(deferral.bounce_capacity() >= CheckpointDeferral::kBounceBytes &&
+              deferral.bounce_capacity() <= expected_bounce,
+          "bounce buffer stays between floor and planned target (covering 1 MiB retry fallback)");
     {   // a deferred save is a snapshot: the stream's later work changes the live state, the bytes are the earlier ones
         d.fill(1);
+        const size_t b_loose = b_pinned ? 0 : total;
+        const bool b_fits = b_loose <= deferral.bounce_capacity();
         check(deferral.save({{b.data(), d.regions()}}, work, b.data(), err), "deferred save");
-        check(deferral.pending() == b.data(), "the save is in flight");
+        check(b_fits ? deferral.pending() == b.data() : deferral.pending() == nullptr,
+              "save to b defers iff its loose bytes fit the bounce buffer");
         for (void* p : d.bufs) cuda_check(cudaMemsetAsync(p, 0x5a, 1, work));   // later work on the same stream
         cuda_check(cudaStreamSynchronize(work));
         check(deferral.finish(err) && deferral.pending() == nullptr, "finish the save");
         check(std::equal(b.begin(), b.end(), original.begin()), "the deferred bytes are the state at the call");
         check(deferral.finish(err), "finishing again is a no-op");
+        // deferred restore via the spare (and pinned bounce buffer when pooled blocks are pageable) restores bitwise
+        d.fill(77);
+        check(deferral.restore({{b.data(), d.regions()}}, work, err), "deferred restore");
+        cuda_check(cudaStreamSynchronize(work));
+        check(d.read() == original, "deferred restore is bitwise the saved state");
     }
     {   // two saves in a row: the second waits for the first; both land
         d.fill(1);
@@ -120,18 +162,18 @@ int main() {
         check(std::equal(b.begin(), b.end(), original.begin()) && std::equal(c.begin(), c.end(), second.begin()),
               "each save holds the state of its own call");
     }
-    {   // several segments, one of them ordinary host memory small enough for the bounce buffer
+    {   // several segments, one of them ordinary host memory
         d.fill(1);
         const std::vector<DeviceRegion> r = d.regions();
         const std::vector<DeviceRegion> head(r.begin(), r.begin() + 60), tail(r.begin() + 60, r.end());
         size_t head_bytes = 0;
         for (const DeviceRegion& x : head) head_bytes += x.bytes;
         std::vector<uint8_t> loose(total - head_bytes);   // not page-locked
-        check(loose.size() > CheckpointDeferral::kBounceBytes || true, "setup");
-        const bool fits = loose.size() <= CheckpointDeferral::kBounceBytes;
-        check(deferral.save({{b.data(), head}, {loose.data(), tail}}, work, b.data(), err), "save to a locked and an ordinary segment");
+        const size_t total_loose = (b_pinned ? 0 : head_bytes) + loose.size();
+        const bool fits = total_loose <= deferral.bounce_capacity();
+        check(deferral.save({{b.data(), head}, {loose.data(), tail}}, work, b.data(), err), "save to a pooled and an ordinary segment");
         check(fits ? deferral.pending() == b.data() : deferral.pending() == nullptr,
-              "ordinary bytes beyond the bounce buffer are saved at once");
+              "ordinary bytes defer iff they fit the bounce buffer");
         check(deferral.finish(err), "finish");
         check(std::equal(b.begin(), b.begin() + (std::ptrdiff_t) head_bytes, original.begin()) &&
               std::equal(loose.begin(), loose.end(), original.begin() + (std::ptrdiff_t) head_bytes),

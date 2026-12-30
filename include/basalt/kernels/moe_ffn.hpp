@@ -59,6 +59,7 @@ struct TilePlan {
     const int32_t* dst = nullptr;
     const int32_t* tok = nullptr;
     int pairs = 0;
+    bool packed_xh = false;   ///< xh already holds the packed f16 input rows
 };
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);

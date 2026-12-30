@@ -27,7 +27,7 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : b.max_lookup_window();
+    const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : std::max(b.max_lookup_window(), b.solo_copy_window());
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
@@ -35,6 +35,7 @@ Flow Request::decode_loop(B& b) {
     for (int64_t i = 0; i < fold_p0; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
     finish = "length";
     b.decode_state_begin();
+    if constexpr (kSpec) b.relax_begin();
     d0 = Clock::now();
     if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(FirstTokenTiming::Setup, d0);
     b.decode_stats_begin();
@@ -75,16 +76,27 @@ Flow Request::decode_loop(B& b) {
         if constexpr (kSpec) {
             if (gguard != nullptr && gguard->on() && !first_window && ppl == nullptr && !b.window_held() &&
                 !(b.is_tree_draft() && !from_sfx)) {
-                const int most = (int) std::min<int64_t>({(int64_t) b.max_window(), b.most_rows(), runtime_.o.max_context - p});
+                // a copy wider than the drafter's window keeps its own rows: every token the grammar takes stays in it
+                const bool wide_tile = from_sfx && T > b.max_lookup_window();
+                const int width = wide_tile ? T
+                                  : (from_sfx && T > b.max_window() ? std::min(T, b.max_lookup_window()) : b.max_window());
+                const int most = (int) std::min<int64_t>({(int64_t) width, b.most_rows(), runtime_.o.max_context - p});
                 if (most >= 2) {
                     const int n_in = T - 1;
-                    const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
-                    const bool allow_extend = from_sfx || req_sp.greedy || req_temperature <= 0.0f;
+                    const int cap = wide_tile ? n_in
+                        : (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
+                    const bool allow_extend = !wide_tile && (from_sfx || req_sp.greedy || req_temperature <= 0.0f);
                     const int max_extend_kept = allow_extend ? b.grammar_extend_limit(n_in, from_sfx, sfx_match) : 0;
-                    const auto gr = gguard->refine_drafts(window.data() + 1, n_in, cap, b.can_grammar_draft(),
+                    const auto gr = gguard->refine_drafts(window.data() + 1, n_in, cap, !wide_tile && b.can_grammar_draft(),
                                                           allow_extend, true, max_extend_kept);
                     if (gr.pruned || gr.added) {
-                        T = gr.n + 1;
+                        const bool sampled_neural = !(req_sp.greedy || req_temperature <= 0.0f) && !from_sfx;
+                        int next_t = basalt::program::grammar::Guard::window_drafts(gr, most - 1, sampled_neural) + 1;
+                        if (wide_tile && next_t > b.max_window()) {
+                            const int tile = basalt::spec::SuffixDrafter::copy_tile(next_t, T);
+                            next_t = tile > b.max_window() ? tile : b.max_window();
+                        }
+                        T = next_t;
                         from_grammar = true;
                         if (!from_sfx) n_neural = gr.kept;
                         b.note_grammar_draft(gr.pruned, gr.added);
@@ -143,6 +155,7 @@ Flow Request::decode_loop(B& b) {
             if constexpr (kSpec) b.relax_note_forced(a);
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
+            a = b.relax_accept_drafts(T, a);
         }
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
         if (script_guard.on && ppl == nullptr && runtime_.script_vocab) {
@@ -256,6 +269,9 @@ Flow Request::decode_loop(B& b) {
         // the picks this window sends and the rows it keeps: a window that ends the reply keeps no row past its
         // last pick, and that pick is the next token, as at any window's end
         const ReplyRows rr = reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, ppl != nullptr);
+        if constexpr (kSpec) {
+            if (e0 == 0 && rr.emit > 0) b.relax_observe_emitted(e0, e0 + rr.emit - 1);
+        }
         const int keep = grammar_dead ? std::max(e0 + 1, rr.keep) : rr.keep;
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
         const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;

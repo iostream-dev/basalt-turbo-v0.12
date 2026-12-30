@@ -74,6 +74,7 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
             sum += bv;
             __syncwarp();
         }
+        __syncwarp();
         if (lane == 0) {
             const float inv = 1.0f / fmaxf(sum, 6.103515625e-5f);
             for (int k = 0; k < n_used; ++k) {

@@ -46,7 +46,19 @@ public:
     /// The head `load` makes, from the headers only.
     static bool plan_form(const std::vector<std::string>& shards, const ModelFile& mf, Form& out, std::string& err);
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
+    /// Opt-in batched full-vocabulary top-K raw logits over `n_rows` post-output-HC hidden rows (for --exp tap_dump).
+    /// `mixed_f32` (device [n_rows, n_in]) is required; `mixed_bf16` (device [n_rows, n_in], optional) avoids re-packing
+    /// when `head_topk` runs. Writes `[n_rows, topk]` int32 ids and IEEE fp16 raw logits to host buffers `out_ids` and
+    /// `out_logits_f16` (sorted descending by logit, ties to lower id). `scratch_region` / `scratch_bytes` may supply an
+    /// idle device buffer (e.g. prefill's scratch region) to avoid temporary VRAM allocations; otherwise a bounded chunk
+    /// scratch is allocated and freed before return. `exact_w8a8` forces the full-vocab exact head + `row_logprobs`
+    /// even when `i8p() != nullptr && topk <= 16`.
+    bool run_topk(const float* mixed_f32, const uint16_t* mixed_bf16, int64_t n_rows, int topk,
+                  int32_t* out_ids, uint16_t* out_logits_f16, void* stream, std::string& err,
+                  void* scratch_region = nullptr, size_t scratch_bytes = 0, bool exact_w8a8 = false) const;
     uint64_t weight_bytes() const { return bytes_; }
+    int n_in() const { return n_in_; }
+    int n_out() const { return n_out_; }
     bool loaded() const { return weights_ != nullptr || i8p_ != nullptr; }
     /// The GGUF blocks, for the verify window's multi-column head (null for an int8 head).
     const void* weights() const { return weights_; }

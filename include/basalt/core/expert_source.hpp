@@ -296,6 +296,9 @@ public:
     /// `victim_quota` (optional, per layer): coldest prompt-lend primaries of each layer to leave unbacked as
     /// eligible eviction victims for adaptive promotion; [`prompt_lend_from`, `prompt_lend_hi`) bounds the
     /// prompt region (the KV tail at the cache's top stays backed). Both apply only with a lend region.
+    /// `prompt_lend_ram_bytes`: < 0 = unbounded (stock behavior); 0 = disable RAM backing of GPU-resident
+    /// prompt-lendable slots while keeping spilled experts and adaptive swap spares; > 0 = cap lend backing
+    /// to at most that many bytes.
     /// pin_cache_complement in two steps, for a start's one pass: the copy is allocated and laid out and its reads are
     /// queued in `reads` (complement_ready() is true, blob() points at where each expert lands); a step of `reads` pins
     /// it once they have landed, before the pass copies from it, and finish_complement() reports it (`unbuffered`: the
@@ -307,7 +310,7 @@ public:
         const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false,
         bool peer_start = false,
         const std::vector<int64_t>* victim_quota = nullptr, int64_t prompt_lend_from = -1,
-        int64_t prompt_lend_hi = -1);
+        int64_t prompt_lend_hi = -1, int64_t prompt_lend_ram_bytes = -1);
     bool finish_complement(bool unbuffered, std::string& err);
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).
@@ -334,6 +337,10 @@ public:
     bool repin_finish(std::string& err);
     /// Backed primaries in the lend region (the suffix may have victim-quota holes).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
+    /// Lent slots the victim quota left unbacked on purpose.
+    int64_t quota_reserved_slots() const { return complement_quota_reserved_; }
+    /// Whether `--prompt-lend-ram-mib` capped the lend region tighter than available RAM.
+    bool lend_ram_capped() const { return pending_complement_.lend_ram_capped; }
     /// Highest slot the victim quota left unbacked, plus one (0 without a reserve): elastic-KV reclaim
     /// must not shrink the cache below this, or regrow cannot restore the reserved victims.
     int64_t quota_floor_slots() const { return complement_quota_hi_; }
@@ -523,7 +530,6 @@ private:
         double reg_s = 0;
         bool pinned_ok = false;
         std::string note;
-        bool pin = false;
         std::chrono::steady_clock::time_point pin_t0{};
         double alloc_s = 0;
         uint64_t read_bytes = 0;
@@ -533,6 +539,7 @@ private:
         bool pin_after_reads = false;   ///< pinned or locked once the reads have landed
         bool register_arena = false;    ///< by a registration with the driver (else a working-set lock)
         std::vector<uint64_t> bounds;   ///< where a refused registration may be cut
+        bool lend_ram_capped = false;   ///< --prompt-lend-ram-mib capped the lend region tighter than RAM
     } pending_complement_;
     /// Pins the landed copy: registered (mapped) where the driver takes it, the rest locked in the working set.
     void pin_landed_complement();
@@ -553,8 +560,8 @@ private:
     std::unordered_map<uint64_t, uint64_t> spare_cap_;        // offset -> true slot capacity while taken or landed
     std::atomic<int64_t> file_reads_{0};
     int64_t reads_ = 0;
-    int fd_ = -1;
-    std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
+    std::shared_ptr<const platform::OpenedFile> file_;
+    std::string path_;   ///< the mapped file's path for diagnostics
 };
 
 // ================================ THE RESIDENT ARENA ================================

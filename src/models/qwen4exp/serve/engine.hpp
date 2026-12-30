@@ -229,7 +229,7 @@ private:
     struct LoanEvents;
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
-    bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
+    bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist, std::string* why = nullptr);
     void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
     bool finish_loan_return(bool wait, std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
@@ -240,6 +240,9 @@ private:
     // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory) and whatever
     // else allocates meanwhile.
     static constexpr uint64_t kOwnHeadroom = 1ull << 30;
+    // With one slot no other slot backs cells beside or after a read, so only what else allocates counts.
+    static constexpr uint64_t kOwnHeadroomAlone = 128ull << 20;
+    uint64_t own_headroom() const { return o.batch > 1 ? kOwnHeadroom : kOwnHeadroomAlone; }
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).
@@ -261,6 +264,7 @@ private:
     static constexpr int kPenaltyWindowCap = basalt::program::serve::Runtime::kPenaltyWindowCap;
     int32_t* d_hist{};
     int32_t* d_hist_b{};   ///< chain B's penalty histories (pipe_batch_on): chain B's sampler reads them while chain A's next window stages its own
+    int32_t* hist_pin{};   ///< pinned host staging for single-stage async penalty-history uploads to d_hist
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
     basalt::core::Verifier ver{};
@@ -277,9 +281,9 @@ private:
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     std::vector<float*> hand_hosts{};
     float* hb_host{};
-    std::vector<float*> df_tap_hosts{};
-    float* df_tap_dev[2]{};
-    std::vector<float*> df_pf_tap_dev{};
+    std::vector<uint16_t*> df_tap_hosts{};
+    uint16_t* df_tap_dev[2]{};
+    std::vector<uint16_t*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
     bool pipe_reserve_held_{};   ///< true while o.vram_reserve_mib still holds the startup kPipeReserveMib bump
@@ -567,6 +571,7 @@ private:
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
+    void home_kv_evicted(int64_t live, int64_t lb, int64_t le);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr,
                       const std::function<bool(std::string&)>& before_reclaim = {});
     int64_t min_loan_chunk() const;   // the smallest chunk a prompt loan is planned for
@@ -718,7 +723,7 @@ private:
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
-    int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
+    int32_t solo_out[basalt::core::Verifier::kSoloGraphCap] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
@@ -764,7 +769,10 @@ private:
     void trims_due_apply();
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
+    PromptHead prompt_head(bool beside) const;
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
+    uint64_t slot_preempt_room_wanted(int b, int64_t positions, int64_t prompt_tokens,
+                                      const basalt::model::ModelSession* const* idle, int n_idle);
     std::optional<uint64_t> own_chunk_shortfall(int64_t chunk);   ///< no result if the prompt cannot use owned buffers
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);

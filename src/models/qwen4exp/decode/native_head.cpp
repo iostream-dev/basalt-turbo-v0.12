@@ -4,8 +4,12 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -13,10 +17,12 @@
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <vector>
 #include "basalt/log.hpp"
 
 namespace basalt::core {
@@ -104,7 +110,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
             return false;
         }
         LoadItem it;   // read in the caller's pass; finish() rewrites the rows once they have landed
-        it.file = reads.file(gguf.path());
+        it.file = reads.file(gguf.path(), gguf.file());
         it.off = gguf.data_start() + tensor->offset;
         it.bytes = bytes;
         it.dev = weights;
@@ -163,7 +169,7 @@ bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadP
     }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    const int file = reads.file(r.path);
+    const int file = reads.file(r);
     const uint64_t codes = (uint64_t) n_in_ * (uint64_t) n_out_;
     LoadItem c;
     c.file = file;
@@ -240,6 +246,193 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
     return true;
 }
 
+bool NativeHead::run_topk(const float* mixed_f32, const uint16_t* mixed_bf16, int64_t n_rows, int topk,
+                          int32_t* out_ids, uint16_t* out_logits_f16, void* stream, std::string& err,
+                          void* scratch_region, size_t scratch_bytes, bool exact_w8a8) const {
+    if (n_rows <= 0) return true;
+    if (!loaded() || (!mixed_f32 && !mixed_bf16) || !out_ids || !out_logits_f16 || !stream) {
+        err = "native head topk: requires loaded weights, device inputs, host outputs, and stream";
+        return false;
+    }
+    if (topk < 1 || topk > basalt::kernels::kLogprobMaxTop) {
+        err = "native head topk: topk out of range (1..64)";
+        return false;
+    }
+    const auto align256 = [](size_t b) -> size_t { return (b + 255u) & ~(size_t) 255u; };
+    const auto cs = static_cast<cudaStream_t>(stream);
+    const bool use_head_topk = !exact_w8a8 && i8p_ != nullptr && n_in_ == basalt::kernels::head_topk::kHidden &&
+                               topk <= basalt::kernels::head_topk::kTop;
+    if (!use_head_topk && mixed_f32 == nullptr) {
+        err = "native head topk: exact head path requires FP32 mixed rows";
+        return false;
+    }
+
+    struct OwnedBuf {
+        void* ptr = nullptr;
+        ~OwnedBuf() {
+            if (ptr != nullptr) (void) cudaFree(ptr);
+        }
+    } owned;
+
+    auto bytes_for = [&](int B) -> size_t {
+        const size_t lp_b = align256((size_t) B * (size_t) basalt::kernels::kLogprobStride * sizeof(float));
+        if (use_head_topk) {
+            const size_t scr_b = align256(basalt::kernels::head_topk::scratch_bytes(n_out_, B));
+            const size_t pack_b = mixed_bf16 == nullptr ? align256((size_t) B * (size_t) n_in_ * sizeof(uint16_t)) : 0u;
+            return scr_b + lp_b + pack_b;
+        }
+        const size_t logits_b = align256((size_t) B * (size_t) n_out_ * sizeof(float));
+        const size_t lps_b = align256(basalt::kernels::row_logprobs_scratch_floats(B, n_out_) * sizeof(float));
+        const size_t picks_b = align256((size_t) B * sizeof(int32_t));
+        const size_t xq_b = i8p_ == nullptr ? align256(basalt::kernels::native_q8_1_bytes(n_in_, B)) : 0u;
+        return logits_b + lps_b + lp_b + picks_b + xq_b;
+    };
+
+    // Pick a VRAM-safe chunk size B; prefer reusing the caller's idle scratch region (zero extra allocations).
+    const int head_topk_cands[] = {128, 64, 32, 16, 8};
+    const int i8_exact_cands[] = {32, 16, 8, 4, 1};
+    const int mmvq_cands[] = {8, 4, 2, 1};
+    const int* cands = use_head_topk ? head_topk_cands : (i8p_ != nullptr ? i8_exact_cands : mmvq_cands);
+    const int n_cands = use_head_topk ? 5 : (i8p_ != nullptr ? 5 : 4);
+
+    int chunk_B = 0;
+    uint8_t* base = nullptr;
+    if (scratch_region != nullptr && scratch_bytes > 0) {
+        for (int i = 0; i < n_cands; ++i) {
+            const int B = (int) std::min<int64_t>(n_rows, cands[i]);
+            if (B > 0 && bytes_for(B) <= scratch_bytes) {
+                chunk_B = B;
+                base = static_cast<uint8_t*>(scratch_region);
+                break;
+            }
+        }
+    }
+    if (base == nullptr) {
+        // Bound temporary allocation to <= ~36 MiB on 16 GB cards (B <= 64 for head_topk, B <= 32 for exact).
+        const int max_alloc_B = use_head_topk ? 64 : (i8p_ != nullptr ? 32 : 8);
+        for (int i = 0; i < n_cands; ++i) {
+            if (cands[i] > max_alloc_B) continue;
+            const int B = (int) std::min<int64_t>(n_rows, cands[i]);
+            if (B <= 0) continue;
+            const size_t need = bytes_for(B);
+            if (cudaMalloc(&owned.ptr, need) == cudaSuccess) {
+                chunk_B = B;
+                base = static_cast<uint8_t*>(owned.ptr);
+                break;
+            }
+            (void) cudaGetLastError();
+        }
+        if (base == nullptr) {
+            err = "native head topk: out of device memory for chunked top-K scratch";
+            return false;
+        }
+    }
+
+    uint8_t* cur = base;
+    auto take = [&](size_t bytes) -> void* {
+        void* p = cur;
+        cur += align256(bytes);
+        return p;
+    };
+
+    void* topk_scr = nullptr;
+    float* logits = nullptr;
+    float* lp_scr = nullptr;
+    float* lp_dev = nullptr;
+    int32_t* picks_dev = nullptr;
+    void* xq_dev = nullptr;
+    uint16_t* bf16_dev = nullptr;
+
+    const int kStride = basalt::kernels::kLogprobStride;
+    if (use_head_topk) {
+        topk_scr = take(basalt::kernels::head_topk::scratch_bytes(n_out_, chunk_B));
+        lp_dev = static_cast<float*>(take((size_t) chunk_B * (size_t) kStride * sizeof(float)));
+        if (mixed_bf16 == nullptr) bf16_dev = static_cast<uint16_t*>(take((size_t) chunk_B * (size_t) n_in_ * sizeof(uint16_t)));
+    } else {
+        logits = static_cast<float*>(take((size_t) chunk_B * (size_t) n_out_ * sizeof(float)));
+        lp_scr = static_cast<float*>(take(basalt::kernels::row_logprobs_scratch_floats(chunk_B, n_out_) * sizeof(float)));
+        lp_dev = static_cast<float*>(take((size_t) chunk_B * (size_t) kStride * sizeof(float)));
+        picks_dev = static_cast<int32_t*>(take((size_t) chunk_B * sizeof(int32_t)));
+        if (i8p_ == nullptr) xq_dev = take(basalt::kernels::native_q8_1_bytes(n_in_, chunk_B));
+        if (cudaMemsetAsync(picks_dev, 0, (size_t) chunk_B * sizeof(int32_t), cs) != cudaSuccess) {
+            err = std::string("native head topk: picks memset failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+
+    const uint8_t* i8_planes = static_cast<const uint8_t*>(i8p_);
+    const float* i8_scales = i8p_ != nullptr
+        ? reinterpret_cast<const float*>(i8_planes + (((size_t) n_out_ * (size_t) n_in_ + 15u) & ~(size_t) 15u))
+        : nullptr;
+
+    std::vector<float> h_lp((size_t) chunk_B * (size_t) kStride);
+
+    try {
+        for (int64_t off = 0; off < n_rows; off += chunk_B) {
+            const int nb = (int) std::min<int64_t>(chunk_B, n_rows - off);
+            if (use_head_topk) {
+                const uint16_t* x_bf16 = mixed_bf16 != nullptr ? (mixed_bf16 + (size_t) off * (size_t) n_in_) : bf16_dev;
+                if (mixed_bf16 == nullptr) {
+                    basalt::kernels::wgemm::pack(mixed_f32 + (size_t) off * (size_t) n_in_, n_in_, n_in_, nb, bf16_dev, stream);
+                }
+                basalt::kernels::head_topk::run(x_bf16, nb, 1, 1, i8_planes, i8_scales, nullptr, n_out_, lp_dev, kStride,
+                                                topk_scr, stream);
+            } else {
+                const float* x_f32 = mixed_f32 + (size_t) off * (size_t) n_in_;
+                if (i8p_ != nullptr) {
+                    basalt::kernels::w8a8_quantize(x_f32, scratch_, n_in_, nb, stream);
+                    if (basalt::kernels::w8a8_vhead_full_supported(n_in_, n_out_, nb)) {
+                        basalt::kernels::w8a8_vhead_full(i8p_, n_in_, n_out_, scratch_, nb, logits, stream);
+                    } else {
+                        basalt::kernels::i8p_head(i8p_, n_in_, n_out_, scratch_, nb, logits, stream);
+                    }
+                } else if (type_ == 13) {
+                    basalt::kernels::native_q5_k_f32(weights_, x_f32, xq_dev, logits, n_in_, n_out_, nb, stream);
+                } else if (planes_) {
+                    basalt::kernels::native_quantize_q8_1(x_f32, xq_dev, n_in_, nb, stream);
+                    basalt::kernels::q80p_mmvq(weights_, xq_dev, logits, n_in_, n_out_, nb, stream);
+                } else {
+                    basalt::kernels::native_quantize_q8_1(x_f32, xq_dev, n_in_, nb, stream);
+                    basalt::kernels::native_mmvq(type_, weights_, xq_dev, logits, n_in_, n_out_, nb, stream);
+                }
+                basalt::kernels::row_logprobs(logits, nb, n_out_, picks_dev, topk, lp_dev, lp_scr, stream);
+            }
+
+            if (cudaMemcpyAsync(h_lp.data(), lp_dev, (size_t) nb * (size_t) kStride * sizeof(float), cudaMemcpyDeviceToHost,
+                                cs) != cudaSuccess ||
+                cudaStreamSynchronize(cs) != cudaSuccess) {
+                err = std::string("native head topk: D2H sync failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+
+            for (int r = 0; r < nb; ++r) {
+                const float* row = h_lp.data() + (size_t) r * (size_t) kStride;
+                const float lse = row[1];   // 0.0f for head_topk; exact logsumexp for row_logprobs
+                int32_t* dst_id = out_ids + (size_t) (off + r) * (size_t) topk;
+                uint16_t* dst_lg = out_logits_f16 + (size_t) (off + r) * (size_t) topk;
+                for (int j = 0; j < topk; ++j) {
+                    int32_t id = -1;
+                    std::memcpy(&id, &row[2 + 2 * j], sizeof(int32_t));
+                    const float raw_logit = row[3 + 2 * j] + lse;
+                    dst_id[j] = id;
+                    dst_lg[j] = basalt::kernels::f16_from_f32(raw_logit);
+                }
+            }
+        }
+    } catch (const std::exception& error) {
+        (void) cudaStreamSynchronize(cs);
+        err = std::string("native head topk: ") + error.what();
+        return false;
+    }
+
+    const cudaError_t status = cudaPeekAtLastError();
+    if (status != cudaSuccess) {
+        err = std::string("native head topk: ") + cudaGetErrorString(status);
+        return false;
+    }
+    return true;
+}
+
 // ================================ THE NATIVE EMBEDDING ================================
 
 namespace {
@@ -278,7 +471,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             return false;
         }
         LoadItem it;   // the table, read in the caller's pass
-        it.file = reads.file(gguf.path());
+        it.file = reads.file(gguf.path(), gguf.file());
         it.off = gguf.data_start() + t->offset;
         it.bytes = bytes_;
         if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {

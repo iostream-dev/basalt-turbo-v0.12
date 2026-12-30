@@ -1,6 +1,8 @@
 """The thinking of a reply: the loop watch, a pass's sampling, the cap a text prompt settles and the close that ends it."""
 from __future__ import annotations
 
+import collections
+
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
 
@@ -23,20 +25,70 @@ def phase_sampling(sampling, thinking: bool, in_thinking: bool):
     return pass_sampling, phase_thinking
 
 
-class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token repeated, or code blocks piling up."""
+NGRAM_WINDOW = 512
+NGRAM_WARMUP = 128
 
-    def __init__(self):
+
+class ThinkWatch:
+    """Reads a reply's thinking for a loop: one token repeated, a repeated N-token phrase, or code blocks piling up."""
+
+    def __init__(self, ngram_n: int = 8, ngram_repeats: int = 4,
+                 ngram_window: int = NGRAM_WINDOW, ngram_warmup: int = NGRAM_WARMUP):
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
+        self.ngram_n = max(0, int(ngram_n))
+        self.ngram_repeats = max(2, int(ngram_repeats))
+        self.ngram_window = max(1, int(ngram_window))
+        self.ngram_warmup = max(0, int(ngram_warmup))
+        self._pos: int = 0
+        self._ring: collections.deque[int] = collections.deque(maxlen=self.ngram_n)
+        self._evict: collections.deque[tuple[int, tuple[int, ...]]] = collections.deque()
+        self._hits: dict[tuple[int, ...], collections.deque[int]] = {}
+        self.ngram_reason: str = ""
 
     def token(self, t, reasoning: bool) -> None:
         """One generated token, read while the parser is (or is not) inside the thinking."""
-        if reasoning:
-            self.run_n = self.run_n + 1 if t == self.run_id else 1
-            self.run_id = t
-        else:
+        if not reasoning:
             self.run_n = 0
+            if self._pos or self.ngram_reason:
+                self.reset_ngram()
+            return
+        self.run_n = self.run_n + 1 if t == self.run_id else 1
+        self.run_id = t
+        if self.ngram_n <= 0 or self.ngram_reason:
+            return
+        self._pos += 1
+        self._ring.append(int(t))
+        if len(self._ring) < self.ngram_n:
+            return
+        gram = tuple(self._ring)
+        cutoff = self._pos - self.ngram_window
+        while self._evict and self._evict[0][0] < cutoff:
+            old_pos, old_gram = self._evict.popleft()
+            old_dq = self._hits.get(old_gram)
+            if old_dq and old_dq[0] == old_pos:
+                old_dq.popleft()
+                if not old_dq:
+                    del self._hits[old_gram]
+        dq = self._hits.get(gram)
+        if dq is None:
+            dq = collections.deque((self._pos,))
+            self._hits[gram] = dq
+            self._evict.append((self._pos, gram))
+        elif not dq or self._pos - dq[-1] >= self.ngram_n:
+            dq.append(self._pos)
+            self._evict.append((self._pos, gram))
+        if self._pos >= self.ngram_warmup and len(dq) >= self.ngram_repeats:
+            self.ngram_reason = (
+                f"repeated {self.ngram_n}-token phrase {len(dq)} times within {self.ngram_window} tokens"
+            )
+
+    def reset_ngram(self) -> None:
+        self._pos = 0
+        self._ring.clear()
+        self._evict.clear()
+        self._hits.clear()
+        self.ngram_reason = ""
 
     def stagnated(self, piece: str, reasoning: bool, max_codeblocks: int) -> str:
         """Why the thinking has stalled on code blocks ("" when it has not) after this piece of text."""

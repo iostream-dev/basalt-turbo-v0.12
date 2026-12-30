@@ -10,7 +10,7 @@
 // latest position itself; only a repeated key takes an entry in older_ for the others. The tables double as the history
 // grows; appends are amortized O(1).
 // A proposal checks the candidates of both, extends each match backwards up to `max_match`, and takes the longest
-// (most recent on ties). Matches shorter than `min_match` propose nothing.
+// (a continuing long copy wins ties, otherwise the most recent). Matches shorter than `min_match` propose nothing.
 // A generation that quotes its input follows one source position for hundreds of tokens, so the drafter also keeps
 // the position its last proposal read from and reads on from it while the history keeps reproducing it: a cursor
 // hit needs no search and cannot answer with another occurrence of the same suffix. The cursor is state like
@@ -30,11 +30,35 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
-    /// Only extend greedy copies. A sampled continuation tends to diverge early, leaving most of
-    /// a wide verification unused. Keep the regular window at a short tail or under a grammar.
-    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
-        if (!greedy || constrained || room <= neural) return neural;
+    /// The rows a copy may fill. A greedy, unconstrained one takes the verifier's whole width. A sampled continuation, or
+    /// one under a grammar, tends to diverge earlier, leaving most of a wide verification unused: it goes as wide as
+    /// `wide_cap`, the width its own copies have earned (WideCopy, draft_policy.hpp; 0: the regular window). Keep the
+    /// regular window at a short tail.
+    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained, int wide_cap = 0) {
+        if (room <= neural) return neural;
+        if (!greedy || constrained) {
+            if (wide_cap <= neural || lookup <= neural) return neural;
+            if (wide_cap < lookup) lookup = wide_cap;
+        }
         return room < lookup ? (int) room : lookup;
+    }
+
+    /// Whether a lookup proposal may replace neural drafts when `allow_override` is false.
+    /// Under sampling, conditioning adoption on `lookup0 == draft0` changes whether row 0 uses the p/q check
+    /// or a direct draw from p, biasing the marginal away from `lookup0`.
+    static constexpr bool lookup_adopt_allowed(int n_draft, int32_t lookup0, int32_t draft0,
+                                               bool allow_override, bool sampled) noexcept {
+        if (n_draft <= 0 || allow_override) return true;
+        if (sampled) return false;
+        return lookup0 == draft0;
+    }
+
+    /// Complete verifier tile width (64, 32, or 16) fitting within both `room` and `maximum`, or 0.
+    static constexpr int copy_tile(int64_t room, int maximum) {
+        if (maximum >= 64 && room >= 64) return 64;
+        if (maximum >= 32 && room >= 32) return 32;
+        if (maximum >= 16 && room >= 16) return 16;
+        return 0;
     }
 
     /// The proposals that let a lookup window replace a drafter's launch: the window's own room (window - 1 tokens) up
@@ -63,9 +87,22 @@ public:
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     /// Idempotent: repeated calls without an append() in between return the same proposals.
-    int propose(int max_k, int32_t* out);
+    int propose(int max_k, int32_t* out, size_t* source = nullptr);
     /// Propose next tokens as if `extra[0..extra_n)` were appended to the history, without mutating the index.
-    int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
+    int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr,
+                      size_t* source = nullptr) const;
+    /// Limit an early resumption to a real span of the prompt before the response.
+    static int quote_rows(int match, size_t prompt, size_t source, int room);
+    /// Rewrite only proposals: two earlier identical, locally aligned changes are required.
+    bool edit(size_t prompt, size_t source, int n, int32_t* out);
+    /// Carry an edit through a tile boundary only if every intervening token, including
+    /// the target's bonus token, agrees. Never use a proposal as committed history.
+    int resume_edit(int room, int32_t* out, const int32_t* extra = nullptr, size_t count = 0) const;
+
+    /// Try the continuation of a confident prefix of a complete neural block. Returns the
+    /// full verification width (including the anchor), or zero. Does not change the block
+    /// or the index. A success must be sampled as a lookup, without neural probabilities.
+    int splice(const int32_t* block, const float* confidence, int n, int room, int32_t* out) const;
 
     /// A periodic continuation from the last generated tokens. Only a proposal, every row needs verification.
     /// With prompt_numbers, one irregular numeric field may follow an unambiguous list in the prompt.
@@ -98,6 +135,8 @@ private:
 
     int min_match_, max_match_, fill_cap_;
     std::vector<int32_t> hist_;
+    std::vector<int32_t> edited_;   // bounded proposals in the current reply
+    size_t edit_start_ = 0;
     static constexpr uint32_t kLongBit = 1u << 31;
     std::vector<Slot> table_, long_;
     struct Older {
@@ -114,6 +153,8 @@ private:
     /// per accepted token by append() and re-verified backwards by every proposal. 0 means no active cursor, which
     /// is a safe sentinel: a search locks only a source min_match_ deep or deeper, and that leaves next >= min_match_.
     size_t cursor_next_ = 0;
+    size_t copy_distance_ = 0;      // source of a recent long match, even after its index slots are reused
+    int continued_match(const int32_t* extra, size_t extra_n, size_t& end) const;
 };
 
 }  // namespace basalt::spec

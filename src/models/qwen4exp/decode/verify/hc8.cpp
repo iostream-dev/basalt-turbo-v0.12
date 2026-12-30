@@ -58,7 +58,7 @@ void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
     int dev = 0;
     cudaGetDevice(&dev);
     LoadItem it;
-    it.file = reads.file(c.path);
+    it.file = reads.file(c.path, c.file);
     it.off = c.codes;
     it.bytes = (uint64_t) c.rows * c.cols;
     it.dev = at;

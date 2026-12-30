@@ -242,6 +242,104 @@ void parity_q8(int64_t rows, int64_t K) {
     cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
+// MXFP8 blocks (132 bytes per 128 values: four exponent bytes, then 128 E4M3 codes) laid out as MXFP8 planes
+// (mxfp8_planes) against a double reference on code x 2^(d - 127), exact in bf16; rows bitwise at any T
+void parity_mxfp8(int64_t rows, int64_t K) {
+    std::vector<uint8_t> blk((size_t) rows * K / 128 * 132);
+    for (size_t b = 0; b < blk.size() / 132; ++b) {
+        for (int s = 0; s < 4; ++s) blk[b * 132 + s] = (uint8_t) (110 + rng() % 26);
+        for (int k = 0; k < 128; ++k) {
+            uint8_t code;
+            do code = (uint8_t) rng(); while ((code & 0x7f) == 0x7f);   // no NaN
+            blk[b * 132 + 4 + k] = code;
+        }
+    }
+    auto e4m3 = [](uint8_t v) {
+        const int e = (v >> 3) & 15, m = v & 7;
+        const double f = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1 + m / 8.0) * std::ldexp(1.0, e - 7);
+        return v & 0x80 ? -f : f;
+    };
+    uint8_t* d_blk = up(blk);
+    uint8_t* d_pl;
+    cudaMalloc(&d_pl, (size_t) rows * K / 32 * 34);
+    int32_t* d_bad;
+    cudaMalloc(&d_bad, sizeof(int32_t));
+    cudaMemset(d_bad, 0, sizeof(int32_t));
+    wg::mxfp8_planes(d_blk, rows, K, d_pl, d_bad, nullptr);
+    int32_t bad = 0;
+    cudaMemcpy(&bad, d_bad, sizeof bad, cudaMemcpyDeviceToHost);
+    const auto x = make_x(K);
+    float* d_x = up(x);
+    void* act;
+    cudaMalloc(&act, wg::act_bytes(K));
+    float *d_y, *d_y2;
+    cudaMalloc(&d_y, (size_t) R * rows * 4);
+    cudaMalloc(&d_y2, (size_t) R * rows * 4);
+    wg::pack(d_x, K, K, R, act, nullptr);
+    wg::Call c;
+    c.fmt = wg::Format::Mxfp8;
+    c.K = K;
+    c.m[0] = {d_pl, rows, nullptr, d_y, rows};
+    need(c);
+    wg::gemm(c, act, R, ws, nullptr);
+    const auto y = down(d_y, (size_t) R * rows);
+    const auto hx = bf16_rows(act, (size_t) R * K);
+    double worst = 0;
+    for (int t = 0; t < R; ++t)
+        for (int64_t r = 0; r < rows; r += 7) {
+            double sum = 0, sa = 0;
+            for (int64_t k = 0; k < K; ++k) {
+                const size_t b = (size_t) r * (K / 128) + k / 128, v = (size_t) k % 128;
+                const double w = e4m3(blk[b * 132 + 4 + v]) * std::ldexp(1.0, blk[b * 132 + v / 32] - 127);
+                sum += w * hx[(size_t) t * K + k];
+                sa += std::fabs(w * hx[(size_t) t * K + k]);
+            }
+            worst = std::max(worst, std::fabs(y[(size_t) t * rows + r] - sum) / std::max(sa, 1e-30));
+        }
+    int diff = 0;
+    for (int T : {1, 5, 8, 9, 16, 17, 24, 25, 32, 48, 49, 64}) {
+        cudaMemset(d_y2, 0, (size_t) R * rows * 4);
+        c.m[0].y = d_y2;
+        wg::gemm(c, act, T, ws, nullptr);
+        diff += std::memcmp(down(d_y2, (size_t) T * rows).data(), y.data(), (size_t) T * rows * 4) != 0;
+    }
+    // T >= 64 takes the wide instance: 128 rows against one-row calls, bitwise at T 64, 65, 100, 127, 128
+    {
+        constexpr int RW = 2 * wg::kRows;
+        std::vector<float> x2((size_t) RW * K);
+        std::normal_distribution<float> nd;
+        for (int t = 0; t < RW; ++t)
+            for (int64_t k = 0; k < K; ++k) x2[(size_t) t * K + k] = std::ldexp(1.0f, (3 * t) % 20 - 10) * nd(rng);
+        float* d_x2 = up(x2);
+        void* act2;
+        cudaMalloc(&act2, (size_t) RW * K * 2);
+        wg::pack(d_x2, K, K, RW, act2, nullptr);
+        float *d_ref, *d_wide;
+        cudaMalloc(&d_ref, (size_t) RW * rows * 4);
+        cudaMalloc(&d_wide, (size_t) RW * rows * 4);
+        need(c, 2);
+        for (int t = 0; t < RW; ++t) {
+            c.m[0].y = d_ref + (size_t) t * rows;
+            wg::gemm(c, (const uint16_t*) act2 + (size_t) t * K, 1, ws, nullptr);
+        }
+        const auto ref = down(d_ref, (size_t) RW * rows);
+        for (int T : {64, 65, 100, 127, 128}) {
+            cudaMemset(d_wide, 0, (size_t) RW * rows * 4);
+            c.m[0].y = d_wide;
+            wg::gemm(c, act2, T, ws, nullptr);
+            diff += std::memcmp(down(d_wide, (size_t) T * rows).data(), ref.data(), (size_t) T * rows * 4) != 0;
+        }
+        cudaFree(d_x2); cudaFree(act2); cudaFree(d_ref); cudaFree(d_wide);
+    }
+    const bool ok = worst < 5e-5 && diff == 0 && bad == 0;
+    char name[64];
+    std::snprintf(name, sizeof name, "MXFP8 %lldx%lld", (long long) rows, (long long) K);
+    std::printf("%-24s vs double: %.3g; rows bitwise across T: %s; inexact %d%s\n", name, worst, diff ? "NO" : "yes", bad,
+                ok ? "" : "  FAIL");
+    if (!ok) ++fails;
+    cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_bad); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
+}
+
 // q, k, v as one call: each matrix against the reference
 void parity_multi(wg::Format fmt) {
     const int64_t K = 5120;
@@ -625,7 +723,7 @@ void parity_drafter_ffn(int64_t N, int64_t ff) {
 void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool swiglu, bool random = false,
                 std::initializer_list<int> Ts = {1, 8, 16, 32, 48, 64}) {
     const size_t wb = fmt == wg::Format::F8 ? (size_t) rows * K : fmt == wg::Format::Bf16 ? (size_t) rows * K * 2
-                      : fmt == wg::Format::Q8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
+                      : fmt == wg::Format::Q8 || fmt == wg::Format::Mxfp8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
     const size_t per = swiglu ? 2 * wb : wb;
     const int copies = (int) std::max<size_t>(2, (512u << 20) / per + 1);
     std::vector<uint8_t*> d_w((size_t) copies * (swiglu ? 2 : 1));
@@ -899,6 +997,7 @@ int main(int argc, char** argv) {
         bench_call("FP4 head 248320x5120", wg::Format::Nvfp4, 248320, 5120, false);
         bench_call("F8 head 248320x5120", wg::Format::F8, 248320, 5120, false);
         bench_call("Q8 gate 17408x5120", wg::Format::Q8, 17408, 5120, false);
+        bench_call("MXFP8 gate 17408x5120", wg::Format::Mxfp8, 17408, 5120, false);
         return 0;
     }
     for (const Shape& sh : kShapes) parity(sh);
@@ -907,6 +1006,12 @@ int main(int argc, char** argv) {
     parity_multi(wg::Format::F8);
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
+    parity_mxfp8(5120, 5120);
+    parity_mxfp8(9216, 3072);
+    parity_mxfp8(96, 3072);
+    parity_mxfp8(3072, 256);
+    parity_mxfp8(12288, 3072);
+    parity_mxfp8(3072, 3072);
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
     parity_drafter_ffn(2048, 6144);

@@ -55,8 +55,6 @@ TokBlk* tok_buf() {
     return buf;
 }
 
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
-
 // One decoded weight block: |w| bytes, the 64-lane negative-weight mask (codes 9..15, matching sign(kvalues_fp4)),
 // and the 16-lane fp32 scale (sub-block s on lanes 4s..4s+3).
 inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m256i m4b, const __m512i eight,
@@ -75,23 +73,33 @@ inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m256i m
 }
 
 // Pre-pack activations and scales per block: tb[ib * NT + t] so rows stream sequentially with aligned 512-bit loads.
+// Stream each token linearly for hardware prefetch and convert both Q8_0 fp16 scales in a single vcvtph2ps.
 template <int NT>
 inline void prep_tokens(const block_q8_0* const* y, int nb, TokBlk* tb) {
-    for (int ib = 0; ib < nb; ++ib) {
-        for (int t = 0; t < NT; ++t) {
+    const __m512i scale_idx = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    for (int t = 0; t < NT; ++t) {
+        const block_q8_0* yt = y[t];
+        for (int ib = 0; ib < nb; ++ib) {
             TokBlk& dst = tb[(size_t) ib * NT + t];
-            dst.a = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y[t][2 * ib].qs)),
-                                       _mm256_loadu_si256((const __m256i*) y[t][2 * ib + 1].qs), 1);
-            const __m256 d0 = _mm256_set1_ps(h2f(y[t][2 * ib].d));
-            const __m256 d1 = _mm256_set1_ps(h2f(y[t][2 * ib + 1].d));
-            dst.d = _mm512_insertf32x8(_mm512_castps256_ps512(d0), d1, 1);
+            const block_q8_0& b0 = yt[2 * ib];
+            const block_q8_0& b1 = yt[2 * ib + 1];
+            dst.a = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) b0.qs)),
+                                       _mm256_loadu_si256((const __m256i*) b1.qs), 1);
+            const uint32_t pair = (uint32_t) b0.d | ((uint32_t) b1.d << 16);
+            const __m128 fs = _mm_cvtph_ps(_mm_cvtsi32_si128((int) pair));
+            dst.d = _mm512_permutexvar_ps(scale_idx, _mm512_castps128_ps512(fs));
         }
     }
 }
 
-// R rows (each its own block pointer) against NT tokens: res[k][t].
-template <int R, int NT>
-inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, float (*res)[kMaxT]) {
+// R rows (each its own block pointer) against NT tokens: res[k][t]. R * NT <= 16 keeps every accumulator in a ZMM
+// register (4 rows x <= 4 tokens, or 2 rows x <= 8 tokens) with bitwise-identical per-(row, token) block order.
+// When PF is true, prefetches the next pass's R weight rows at the same block offset into L1.
+template <int R, int NT, bool PF = false>
+inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, float (*res)[kMaxT],
+                     const block_nvfp4* const* pf = nullptr) {
+    static_assert(R * NT <= 16, "the accumulators fit the 32 ZMM registers with the decoded rows");
+    if constexpr (!PF) (void) pf;
     const __m512i abs_vals = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kabs_fp4));
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m512i eight = _mm512_set1_epi8(8);
@@ -101,6 +109,9 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
     for (int k = 0; k < R; ++k)
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
+        if constexpr (PF)
+            for (int k = 0; k < R; ++k)
+                _mm_prefetch((const char*) (pf[k] + ib) + sizeof(block_nvfp4) - 1, _MM_HINT_T0);
         __m512i aw[R];
         __mmask64 sm[R];
         __m512 ws[R];
@@ -128,11 +139,33 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
     const int nb = n / QK_NVFP4;
     TokBlk* tb = tok_buf();
     prep_tokens<NT>(y, nb, tb);
-    float res[2][kMaxT];
-    for (int r = r0; r < r1; ++r) {
-        const block_nvfp4* w[2] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),
-                                   (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row)};
-        rows_dot<2, NT>(w, nb, tb, res);
+    const auto gate_row = [&](int i) { return (const block_nvfp4*) (blob + (size_t) i * gu_row); };
+    const auto up_row = [&](int i) { return (const block_nvfp4*) (blob + up_off + (size_t) i * gu_row); };
+    constexpr int R = NT <= 4 ? 4 : 2;
+    float res[R][kMaxT];
+    int r = r0;
+    if constexpr (NT <= 4) {
+        for (; r + 2 <= r1; r += 2) {
+            const block_nvfp4* w[4] = {gate_row(r), up_row(r), gate_row(r + 1), up_row(r + 1)};
+            const int p0 = r + 2 < r1 ? r + 2 : r1 - 1;
+            const int p1 = r + 3 < r1 ? r + 3 : r1 - 1;
+            const block_nvfp4* pf[4] = {gate_row(p0), up_row(p0), gate_row(p1), up_row(p1)};
+            rows_dot<4, NT, true>(w, nb, tb, res, pf);
+            for (int t = 0; t < NT; ++t) {
+                ff[t][r] = swiglu(glu, res[0][t] * sg, res[1][t] * su);
+                ff[t][r + 1] = swiglu(glu, res[2][t] * sg, res[3][t] * su);
+            }
+        }
+    }
+    for (; r < r1; ++r) {
+        const block_nvfp4* w[2] = {gate_row(r), up_row(r)};
+        if constexpr (NT > 4) {
+            const int p0 = r + 1 < r1 ? r + 1 : r1 - 1;
+            const block_nvfp4* pf[2] = {gate_row(p0), up_row(p0)};
+            rows_dot<2, NT, true>(w, nb, tb, res, pf);
+        } else {
+            rows_dot<2, NT>(w, nb, tb, res);
+        }
         for (int t = 0; t < NT; ++t) {
             ff[t][r] = swiglu(glu, res[0][t] * sg, res[1][t] * su);
         }
@@ -147,11 +180,23 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
     const int nb = n / QK_NVFP4;
     TokBlk* tb = tok_buf();
     prep_tokens<NT>(y, nb, tb);
-    float res[2][kMaxT];
+    constexpr int R = NT <= 4 ? 4 : 2;
+    const auto row = [&](int i) { return (const block_nvfp4*) (w0 + (size_t) i * row_bytes); };
+    float res[R][kMaxT];
     int r = r0;
+    for (; r + R <= r1; r += R) {
+        const block_nvfp4* w[R];
+        const block_nvfp4* pf[R];
+        for (int k = 0; k < R; ++k) {
+            w[k] = row(r + k);
+            pf[k] = row(r + R + k < r1 ? r + R + k : r1 - 1);
+        }
+        rows_dot<R, NT, true>(w, nb, tb, res, pf);
+        for (int t = 0; t < NT; ++t)
+            for (int k = 0; k < R; ++k) out[t][r + k] = res[k][t] * sd;
+    }
     for (; r + 2 <= r1; r += 2) {
-        const block_nvfp4* w[2] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes),
-                                   (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes)};
+        const block_nvfp4* w[2] = {row(r), row(r + 1)};
         rows_dot<2, NT>(w, nb, tb, res);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res[0][t] * sd;
@@ -159,7 +204,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
         }
     }
     if (r < r1) {
-        const block_nvfp4* w[1] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes)};
+        const block_nvfp4* w[1] = {row(r)};
         rows_dot<1, NT>(w, nb, tb, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[0][t] * sd;
     }
@@ -173,6 +218,7 @@ bool nvfp4_512_fits(int n_embd, int n_ff) noexcept {
 
 void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, const SwiGlu& glu,
                        const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    if (r0 >= r1 || nt <= 0) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;
@@ -192,6 +238,7 @@ void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 
 void nvfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, float sd, const void* const* act, int nt,
                          float* const* out, int r0, int r1) {
+    if (r0 >= r1 || nt <= 0) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;

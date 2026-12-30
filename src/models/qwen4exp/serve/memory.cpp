@@ -94,6 +94,56 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
     return true;
 }
 
+// On-demand RAM homes for slots about to be evicted by elastic KV growth (only slots >= live, never prompt-lend slots).
+// If RAM above the floor cannot hold them, log and let KV growth proceed — evicted experts fall back to file reads.
+void Engine::home_kv_evicted(int64_t live, int64_t lb, int64_t le) {
+    if (!src.complement_ready() || live < 0 || live >= xcache.slots()) return;
+    std::vector<std::pair<int32_t, int32_t>> give;
+    std::vector<int32_t> slots;
+    const size_t lo = (size_t) (lb * g.n_expert);
+    const size_t hi = std::min<size_t>((size_t) (le * g.n_expert), host_res.size());
+    for (size_t i = lo; i < hi; ++i) {
+        if (host_res[i] >= live) {
+            const int64_t layer = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
+            if (!src.has_resident(layer, ex)) {
+                give.emplace_back((int32_t) layer, (int32_t) ex);
+                slots.push_back(host_res[i]);
+            }
+        }
+    }
+    if (give.empty()) return;
+    std::string he;
+    std::vector<uint8_t*> dst;
+    if (!src.homes_take(give, he, dst)) {
+        basalt::log::info("basalt serve", "elastic KV: RAM home skipped (%s); %zu evicted experts will read from file if routed",
+                          he.c_str(), give.size());
+        return;
+    }
+    const basalt::core::OnDevice on0(home_dev());
+    for (size_t k = 0; k < give.size(); ++k) {
+        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(give[k].first, give[k].second);
+        if (cudaMemcpyAsync(dst[k], xcache.device_slot(slots[k]), bytes, cudaMemcpyDeviceToHost, 0) != cudaSuccess) {
+            basalt::log::warn("basalt serve", "elastic KV: copying evicted expert to RAM failed (%s); falling back to file",
+                              cudaGetErrorString(cudaGetLastError()));
+            (void) cudaDeviceSynchronize();
+            (void) cudaGetLastError();
+            src.homes_abort();
+            return;
+        }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        basalt::log::warn("basalt serve", "elastic KV: syncing evicted expert RAM copies failed (%s); falling back to file",
+                          cudaGetErrorString(cudaGetLastError()));
+        (void) cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        src.homes_abort();
+        return;
+    }
+    src.homes_commit();
+    basalt::log::info("basalt serve", "elastic KV: %zu evicted experts copied to RAM (%.0f MiB held)", give.size(),
+                      (double) src.homes_bytes() / 1048576.0);
+}
+
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way

@@ -100,9 +100,9 @@ public:
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the block input of layer
-    /// l + 1, or the mean of the streams (hc_mean), of its last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from
-    /// 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean = false) {
+    /// l + 1, or the mean of the streams (hc_mean), of its last min(T, rows) rows goes to taps + r * ld + k * n_embd as bf16
+    /// (r from 0); on_chunk reads them.  Null: none.
+    void set_dflash2_taps(uint16_t* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean = false) {
         df_taps_ring_.clear();
         df_tap_slot_ = 0;
         df_taps_ = taps;
@@ -112,7 +112,7 @@ public:
         df_hc_mean_ = hc_mean;
     }
     /// Layer split: a ring of mapped tap buffers rotated per chunk on the first stage and handed down to later stages.
-    void set_dflash2_taps_ring(std::vector<float*> ring, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean) {
+    void set_dflash2_taps_ring(std::vector<uint16_t*> ring, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean) {
         df_taps_ring_ = std::move(ring);
         df_taps_ = df_taps_ring_.empty() ? nullptr : df_taps_ring_[0];
         df_ld_ = ld;
@@ -121,13 +121,24 @@ public:
         df_hc_mean_ = hc_mean;
         df_tap_slot_ = 0;
     }
-    float* last_dflash2_taps() const { return df_taps_; }
+    uint16_t* last_dflash2_taps() const { return df_taps_; }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
-    void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dmtp_taps(uint16_t* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         set_dflash2_taps(taps, ld, rows, std::move(layers));
     }
     /// The rows of a chunk of T the taps hold (its last ones).
     int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
+    /// Opt-in (--exp tap_dump): run output_hc over all T rows of the final layer so on_chunk can read the exact
+    /// post-output_hc hidden states (input to lm_head) and reuse the idle scratch region for chunked top-K logits.
+    /// Zero-op when false (default).
+    void set_capture_final_mixed(bool on) { capture_final_mixed_ = on; }
+    bool capture_final_mixed() const { return capture_final_mixed_; }
+    /// Device pointers valid inside `on_chunk` when `capture_final_mixed()` is true (the chunk's T rows of width n_embd).
+    const float* final_mixed_f32() const;
+    const uint16_t* final_mixed_bf16() const;
+    /// Idle device scratch region valid inside `on_chunk` (non-overlapping with final_mixed_*).
+    void* scratch_region() const;
+    size_t scratch_region_bytes() const;
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
@@ -195,6 +206,7 @@ public:
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
+    bool uses_fused_fp4(int64_t rows) const;
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
@@ -249,6 +261,10 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+
+    /// True (default) when `on_chunk` reads `R_rows`. Set false when `on_chunk` only commits drafter taps or reports
+    /// progress so the model's final layer can skip dead post-KV work and `r_widen` (passing `nullptr` as `R_rows`).
+    bool on_chunk_needs_rows = true;
 
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step
@@ -306,12 +322,13 @@ private:
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int adapter_ = -1;
     int64_t head_chunk_ = 0;
-    float* df_taps_ = nullptr;   ///< set_dflash2_taps
-    std::vector<float*> df_taps_ring_;
+    uint16_t* df_taps_ = nullptr;   ///< set_dflash2_taps
+    std::vector<uint16_t*> df_taps_ring_;
     size_t df_tap_slot_ = 0;
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
     bool df_hc_mean_ = false;
+    bool capture_final_mixed_ = false;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)

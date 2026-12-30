@@ -254,7 +254,8 @@ bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, i
     // A series can verify more rows than the neural chain holds. Advance the kept prefix with the
     // prompt path, then draft from the final chunk. Discarded rows never enter the MTP store.
     if (T > max_t_) {
-        if (max_t_ <= 0 || T > basalt::kernels::kVerifySegMaxT || a < 0 || a >= T) {
+        const int max_wide = std::max((int) basalt::kernels::kVerifySegMaxT, 64);
+        if (max_t_ <= 0 || T > max_wide || a < 0 || a >= T) {
             err = "mtp: draft arguments out of range";
             return false;
         }

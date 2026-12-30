@@ -2,7 +2,9 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "resident_plan.cuh"
 #include "basalt/kernels/gdn_commit.cuh"
@@ -420,15 +422,18 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     resident_plan_block((int) threadIdx.x, ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring,
                         plan_err, tally);
 }
-__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
+__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip,
+                                    unsigned long long* abort) {
     if (*skip == value) return;
-    while (*flag < value) spin_pause();
-    __threadfence_system();
+    host_wait([&] { return doorbell_load_relaxed(flag) >= value; }, abort, 2u);
+    fence_acquire_system();
 }
-__global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
-                                       const uint32_t* skip, uint32_t value) {
-    if (*skip == value) return;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+// One block: its threads agree on whether the wait before gave up, so a plan is copied whole or is all zeros.
+__global__ void copy_plan_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n, const uint32_t* skip,
+                                 uint32_t value, const volatile unsigned long long* abort) {
+    if (skip != nullptr && *skip == value) return;
+    const bool ended = __syncthreads_or(threadIdx.x == 0 && abort != nullptr && *abort != 0) != 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = ended ? 0 : src[i];
 }
 __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
@@ -446,14 +451,15 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
-    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
+    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip, wait_abort_device_word());
     check("wait_flag_ge_or");
 }
-void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
-                                 void* stream) {
+void copy_plan_from_mapped(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
+                           void* stream) {
     if (n <= 0) return;
-    copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value);
-    check("copy_i32_from_mapped_unless");
+    copy_plan_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value,
+                                                           wait_abort_device_word());
+    check("copy_plan_from_mapped");
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream) {
@@ -516,9 +522,48 @@ namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     buf[i] = t;
-} }
+}
+__device__ __forceinline__ void stage_selector_row(int slot, const int32_t* ids, int32_t* old_ids, int32_t* col_of,
+                                                   int base, int rank, const uint16_t* pred_all, const uint16_t* succ_all,
+                                                   uint16_t* pred, uint16_t* succ) {
+    const int token = ids[slot], col = base + slot;
+    __shared__ int skip;
+    if (threadIdx.x == 0) {
+        // A refresh may move an old token to another slot. Only retire its own mapping.
+        const int old = old_ids[slot];
+        if (old >= 0) atomicCAS(col_of + old, col, -1);
+        const int cur = token >= 0 ? col_of[token] : -1;
+        // Never overwrite a permanent [0, base) mapping (widened solo draft vocab / base tier).
+        if (token < 0 || (cur >= 0 && cur < base)) {
+            old_ids[slot] = -1;
+            skip = 1;
+        } else {
+            old_ids[slot] = token;
+            atomicExch(col_of + token, col);
+            skip = 0;
+        }
+    }
+    __syncthreads();
+    if (skip) return;
+    for (int i = threadIdx.x; i < rank; i += blockDim.x) {
+        pred[(size_t) col * rank + i] = pred_all[(size_t) token * rank + i];
+        succ[(size_t) col * rank + i] = succ_all[(size_t) token * rank + i];
+    }
+}
+__global__ void stage_selector_kernel(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int rank,
+                                      const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ) {
+    stage_selector_row(first + blockIdx.x, ids, old_ids, col_of, base, rank, pred_all, succ_all, pred, succ);
+}
+}
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
+}
+void stage_selector(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int n, int rank,
+                    const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ, void* stream) {
+    if (n <= 0) return;
+    stage_selector_kernel<<<n, 256, 0, (cudaStream_t) stream>>>(ids, old_ids, col_of, base, first, rank, pred_all, succ_all,
+                                                               pred, succ);
+    check("stage_selector");
 }
 
 }  // namespace basalt::kernels

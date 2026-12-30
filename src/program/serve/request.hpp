@@ -121,6 +121,7 @@ protected:
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
     bool room_admitted_{true};
+    int64_t admit_reused_{-1};   ///< prefix tokens already known reused when admit_room() runs (-1: query held_tokens)
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -229,6 +230,8 @@ protected:
     virtual Flow set_sampling() = 0;
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}
+    virtual void prompt_sfx_begin() {}
+    virtual void prompt_sfx_end() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
@@ -258,6 +261,10 @@ protected:
     /// Whether a conversation on disk is read with its K/V left in its files, for restore_image to copy into the
     /// session from there (incoming_kv); asked with whether RAM admits its whole image.
     virtual bool disk_kv_in_files(bool) const { return false; }
+    /// Reads the conversation of `m` from the disk tier into `out` (incoming_kv when `in_files`); `ok` as
+    /// ConversationStore::load returns. `bytes`: the RAM the admission allowed the read.
+    virtual Flow load_disk(const basalt::core::ConversationStore::Match& m, uint64_t bytes, bool in_files,
+                           basalt::core::SavedConversation& out, std::string& error, bool& ok);
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
     virtual bool session_reset() { return true; }

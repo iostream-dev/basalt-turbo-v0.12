@@ -89,7 +89,9 @@ bool Engine::round_begin(int running, std::string& e) {
     Host::mark(-1);
     apply_pending(o.reproducible);   // --reproducible: swaps take their next phase at each round
     Host::mark(Host::kApplyPending);
-    if (batch_adapt) {
+    bool any_loan_out = false;
+    for (const PfPart& p : pf_parts) any_loan_out = any_loan_out || !p.lent.empty();
+    if (batch_adapt && !any_loan_out) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
@@ -102,7 +104,24 @@ bool Engine::round_begin(int running, std::string& e) {
             Host::mark(Host::kAdaptJoin);
         }
         {
-            if (xq_stage != 0) {
+            if (xq_stage == 0 && o.adapt_every > 0 && ba_win % o.adapt_every == 0) {
+                const int64_t np0 = xq_noplace;
+                ok = xq_round();
+                ba_swaps += (int64_t) xq.size();
+                ba_noplace += xq_noplace - np0;
+                ++ba_rounds;
+                acted = true;
+            }
+            // A matching CPU copy on both sides means that no copy back is needed. Queue
+            // the incoming transfer a round earlier, after the ordinary residency fence.
+            // Keep a fixed phase boundary for reproducible requests, peers and exchanges.
+            const bool ready = ok && acted && xq_stage == 1 && !o.reproducible && !multi_gpu && !split_same &&
+                               !peer.valid() && xpeers.empty() && srcp == &src && src.complement_ready() &&
+                               std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) {
+                                   return !x.xchg && !x.p2p && src.has_resident(x.layer, x.in) &&
+                                          src.has_resident(x.lout, x.out);
+                               });
+            if (ok && xq_stage != 0 && (!acted || ready)) {
                 const int was = xq_stage;
                 ok = xq_advance(true);
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
@@ -122,13 +141,6 @@ bool Engine::round_begin(int running, std::string& e) {
                         ba_job = true;
                     }
                 }
-                acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
-                const int64_t np0 = xq_noplace;
-                ok = xq_round();
-                ba_swaps += (int64_t) xq.size();
-                ba_noplace += xq_noplace - np0;
-                ++ba_rounds;
                 acted = true;
             }
         }
@@ -289,18 +301,24 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     // the penalty histories, one row of pen_h per window row: a segment's rows as its window gave them, -1 in front (the
     // sampler reads only a row's last penalty_last_n); a window without penalties hands the sampler no buffer
     int32_t* const dh = (c & 1) != 0 && d_hist_b != nullptr ? d_hist_b : d_hist;   // each chain its own buffer
+    const bool hist_async = pen_h > 0 && hist_pin != nullptr && last_st == nullptr && n_stages == 1 && !pipe_batch_on && dh == d_hist;
     if (pen_h > 0) {
+        int32_t* const dst_h = hist_async ? hist_pin : hist_stage.data();
         for (int i = 0; i < n; ++i) {
             const basalt::model::DecodeRequest& r = reqs[i];
             const int hl = r.history != nullptr ? r.history_len : 0;
             for (int j = 0; j < r.n_tokens; ++j) {
-                int32_t* row = hist_stage.data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
+                int32_t* row = dst_h + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
                 std::fill(row, row + (pen_h - hl), -1);
                 if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
             }
         }
+        const size_t bytes = (size_t) R * (size_t) pen_h * sizeof(int32_t);
         const basalt::core::OnDevice on_h(hist_dev);
-        if (basalt::core::device_copy(dh, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        const cudaError_t ce = hist_async ? cudaMemcpyAsync(dh, hist_pin, bytes, cudaMemcpyHostToDevice, ch.v0->stream())
+                                          : basalt::core::device_copy(dh, hist_stage.data(), bytes, cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
             e = "batch: the penalty histories could not be staged";
             return false;
         }
@@ -319,7 +337,10 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         }
     }
     // A multi-slot server waits for the whole publication, never routing around a missing expert.
-    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) return false;
+    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) {
+        if (hist_async) (void) cudaStreamSynchronize(ch.v0->stream());
+        return false;
+    }
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();

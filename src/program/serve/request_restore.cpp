@@ -103,12 +103,13 @@ void Request::respell_prompt() {
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
                           "past the %lld the admission backed",
                           left_from.c_str(), (long long) respell_grown(left, n), (long long) backed);
-    if (first_token_timing) {
+    const bool cold_large = n >= 8192 && meet.held * 2 < n;
+    if (first_token_timing || cold_large) {
         const char* outcome = best ? (meet.exact ? "exact" : "same bytes") :
                               longest_shared < 0 ? "no candidate" : "no eligible continuation";
-        basalt::log::info("basalt serve", "prompt continuation: %s, longest shared ID prefix %lld, "
-                          "eligible held tokens %lld", outcome, (long long) std::max<int64_t>(0, longest_shared),
-                          (long long) meet.held);
+        basalt::log::info("basalt serve", "prompt continuation: %s, prompt %lld tokens, longest shared ID prefix %lld, "
+                          "eligible held tokens %lld", outcome, (long long) n,
+                          (long long) std::max<int64_t>(0, longest_shared), (long long) meet.held);
     }
     if (best == nullptr || !respell_before_media(meet, first_image)) return;
     const int64_t grown = respell_grown(meet, n);
@@ -126,6 +127,12 @@ void Request::respell_prompt() {
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
                       "(%+lld tokens)", from.c_str(), (long long) at, (long long) delta);
     n = grown;
+}
+
+Flow Request::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t, bool in_files,
+                        basalt::core::SavedConversation& out, std::string& error, bool& ok) {
+    ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+    return Flow::proceed;
 }
 
 Flow Request::restore() {
@@ -272,6 +279,7 @@ Flow Request::restore() {
     select_sources();
     const bool will_copy_slot = slot_source >= 0 && !from_disk && parked.tokens <= std::max(resume, slot_tokens);
     if (!room_admitted_ && !will_copy_slot) {
+        admit_reused_ = std::max({resume, slot_tokens, parked.tokens, on_disk.tokens});
         if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
         room_admitted_ = true;
         // Admission can park or preempt another slot into the RAM/disk cache, invalidating
@@ -291,10 +299,13 @@ Flow Request::restore() {
     // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
     // at once, until the guard reads RAM back above its floor.
     mark_first_phase(FirstTokenTiming::Match);
-    const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
+    basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
-    if (!runtime_.batch_on() && (ram_at_start != basalt::platform::RamLevel::Ok || basalt::platform::ram_guard_commit_low()))
+    if (!runtime_.batch_on() && (ram_at_start != basalt::platform::RamLevel::Ok || basalt::platform::ram_guard_commit_low())) {
         runtime_.shed_if_low();
+        ram_at_start = basalt::platform::ram_guard_level();
+        if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
+    }
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
         if (runtime_.ram_low_steady) {
             uint64_t avail = 0, floor = 0;
@@ -325,7 +336,7 @@ Flow Request::restore() {
             // in its prompt read, which hands the slot back)
             if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
                 if (incoming_lent) return_incoming();
-                else if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+                else if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.park_slots());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
                 drop_incoming();
                 runtime_.release_park_heap();
@@ -389,11 +400,14 @@ Flow Request::restore() {
             on_disk = runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter);
             admitted = admitted && on_disk.tokens == wanted;
         }
+        bool loaded = false;
+        if (admitted)
+            if (const Flow flow = load_disk(on_disk, need, in_files, image, de, loaded); flow != Flow::proceed) return flow;
         if (!admitted) {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
                               why ? "the match left the disk tier while RAM was made for it"
                                   : basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
+        } else if (!loaded) {
             incoming_kv.reset();
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
@@ -534,6 +548,7 @@ Flow Request::restore() {
     }
     runtime_.park_keep = -1;
     if (!room_admitted_) {
+        admit_reused_ = resume;
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
                 runtime_.slot_session(slot_b).kv_trim(0);
@@ -621,6 +636,7 @@ Flow Request::restore() {
             resume = 0;
             from_live = false;
             // Re-verify admitted KV backing (and fail closed if a failed mount trimmed or poisoned an arena).
+            admit_reused_ = 0;
             if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
         }
     }

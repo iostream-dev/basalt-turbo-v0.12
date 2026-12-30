@@ -32,6 +32,8 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_dump.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -79,22 +81,24 @@ struct Dflash2GraphCache {
         std::vector<int> key;   // [out0, block, sess[0..count-1]]
         cudaGraphExec_t exec = nullptr;
         bool tried = false;
+        bool extended = false;
     };
     static constexpr size_t kMaxBatch = 16;
     std::vector<Batch> batches;
 
-    Batch* find(int out0, int block, const int* sess, int count) {
+    Batch* find(int out0, int block, const int* sess, int count, bool extended = false) {
         for (Batch& g : batches)
-            if (g.key.size() == (size_t) count + 2 && g.key[0] == out0 && g.key[1] == block &&
+            if (g.extended == extended && g.key.size() == (size_t) count + 2 && g.key[0] == out0 && g.key[1] == block &&
                 std::equal(sess, sess + count, g.key.begin() + 2))
                 return &g;
         return nullptr;
     }
 
-    Batch* admit(int out0, int block, const int* sess, int count) {
-        if (Batch* g = find(out0, block, sess, count)) return g;
+    Batch* admit(int out0, int block, const int* sess, int count, bool extended = false) {
+        if (Batch* g = find(out0, block, sess, count, extended)) return g;
         if (batches.size() >= kMaxBatch) return nullptr;
         Batch& g = batches.emplace_back();
+        g.extended = extended;
         g.key.reserve((size_t) count + 2);
         g.key.push_back(out0);
         g.key.push_back(block);
@@ -102,8 +106,8 @@ struct Dflash2GraphCache {
         return &g;
     }
 
-    bool solo_ready(int sess, int block) {
-        const Batch* g = find(0, block, &sess, 1);
+    bool solo_ready(int sess, int block, bool extended = false) {
+        const Batch* g = find(0, block, &sess, 1, extended);
         return g ? g->exec != nullptr || !g->tried : batches.size() < kMaxBatch;
     }
 
@@ -118,6 +122,8 @@ public:
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+    /// Before bind, return the optional selector pins if the verifier needs them.
+    bool release_selector_pins();
 
     /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
     /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
@@ -158,7 +164,7 @@ public:
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
 
-    /// The taps: [tap_rows(lane)][targets][n_embd] device-accessible fp32, one set a lane: lane 0 the windows' (the serving
+    /// The taps: [tap_rows(lane)][targets][n_embd] device-accessible bf16, one set a lane: lane 0 the windows' (the serving
     /// thread's drafts; a window's rows), lane 1 the prompt reads' (kTapRows rows of a chunk; a read may run beside other
     /// slots' windows).  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
     static constexpr int kTapRows = 2048;
@@ -167,20 +173,21 @@ public:
     struct TapLayout {
         int rows, scratch_rows;
         uint64_t device_bytes(int64_t ld, bool mapped = false) const {
-            return mapped ? 0 : (uint64_t) rows * ld * sizeof(float);
+            return mapped ? 0 : (uint64_t) rows * ld * sizeof(uint16_t);
         }
     };
     static constexpr TapLayout prompt_taps() { return {kTapRows, kLane1Chunk}; }
-    float* taps(int lane) const { return lane_[lane].taps; }
+    uint16_t* taps(int lane) const { return lane_[lane].taps; }
     int tap_rows(int lane) const { return lane_[lane].rows; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
     /// The tap slot that reads completed layer `l`, or -1.
     int tap_slot(int64_t l) const;
 
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
-    /// drafter's own stream and returns once it has run.
+    /// drafter's own stream and returns once it has run.  Optional `dump_ctx` (non-null only when --exp tap_dump is armed)
+    /// appends aligned prefill tokens, BF16 taps, and full-vocab target top-K logits to the rolling shard writer.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
-                const float* taps_override = nullptr);
+                const uint16_t* taps_override = nullptr, const Dflash2TapDumpCtx* dump_ctx = nullptr);
     /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
     /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
     /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
@@ -190,7 +197,7 @@ public:
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
-                       std::string& err, const float* taps_override = nullptr);
+                       std::string& err, const uint16_t* taps_override = nullptr);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
     /// When `draw` is non-null with temperature > 0, draws drafts from softmax(score / draw->temperature) and writes the
     /// exact top-k proposal distribution and tokens into the dedicated solo bank.
@@ -242,10 +249,43 @@ public:
     /// Releases captured batched draft CUDA graphs so they can be recaptured on subsequent drafts.
     void destroy_batch_graphs();
 
+    /// Minimum free VRAM (MiB) required before capturing a draft graph. Batch graphs keep headroom for multi-slot
+    /// caches; a solo graph follows the driver's VRAM floor (paging drivers 256 MiB, non-paging 128 MiB).
+    static constexpr int64_t kBatchGraphMinMib = 450;
+    static constexpr int64_t kSoloGraphFloorPagingMib = 256;
+    static constexpr int64_t kSoloGraphFloorMib = 128;
+    struct GraphRoom {
+        bool ok = false;
+        cudaError_t status = cudaSuccess;
+        size_t free_bytes = 0;
+        int64_t min_mib = 0;
+    };
+    static constexpr int64_t graph_default_min_mib(bool solo, bool paging) {
+        return solo ? (paging ? kSoloGraphFloorPagingMib : kSoloGraphFloorMib) : kBatchGraphMinMib;
+    }
+    static constexpr bool graph_room_ok(size_t free_bytes, int64_t min_mb) {
+        return min_mb <= 0 || (free_bytes >> 20) >= (uint64_t) min_mb;
+    }
+    static constexpr GraphRoom graph_room_from(cudaError_t status, size_t free_bytes, int64_t min_mb) {
+        return {status == cudaSuccess && graph_room_ok(free_bytes, min_mb), status,
+                status == cudaSuccess ? free_bytes : 0, min_mb};
+    }
+
+    /// Opt-in diagnostics (--exp tap_dump=DIR, --exp df2_parity_dump=DIR): armed by Engine::serve() AFTER startup warmup
+    /// so dummy warmup tokens never pollute shards or parity dumps. Zero overhead when unset.
+    void arm_dumps(bool on);
+    bool tap_dump_active() const { return dumps_armed_ && !tap_dump_dir_.empty(); }
+    bool parity_dump_pending() const {
+        return dumps_armed_ && !parity_dir_.empty() && parity_steps_dumped_ < parity_max_steps_;
+    }
+    bool tap_dump_end_sequence(std::string& err);
+    void flush_dumps();
+
     double ms_draft = 0;
     int64_t rounds = 0;
 
 private:
+    friend struct VerifierDiskTestAccess;
     /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
     struct Mat {
         const uint8_t* w = nullptr;
@@ -264,23 +304,40 @@ private:
     void* dev(size_t bytes, bool& ok);
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
-                    std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
-    bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
+                    std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0,
+                    bool extended = false);
+    bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s,
+                         std::string& err, bool extended = false, Dflash2ParityStepData* parity = nullptr);
+    static const char* fmt_name(kernels::wgemm::Format fmt);
+    bool dump_prefill_chunk(int sess, int row0, int n, int64_t pos, const uint16_t* taps_override,
+                            const Dflash2TapDumpCtx& ctx, std::string& err);
+    bool shadow_parity_commit(int sess, int64_t pos, int n, const uint16_t* dev_taps, const uint16_t* dev_ctx_bf16,
+                              cudaStream_t s, std::string& err);
+    bool draft_parity(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
+                      const kernels::CandidateDraw* draw_in);
     bool retire_scratch(std::string& err);
-    void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
+    static GraphRoom graph_room(bool solo = false);
+    void pre_attn(int l, cudaStream_t s, bool normed = false);    // layer l from its input up to q, k and v
     void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
-    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
-    void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
-    void run_part(int k, cudaStream_t s);
+    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in, bool extended = false);   // the head's candidates and the path through them
+    void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr, bool extended = false);
+    void run_part(int k, cudaStream_t s, bool extended = false);
+    bool init_extended(int64_t n_vocab, const std::vector<int32_t>& base, const std::vector<int32_t>& extra, std::string& err);
+    void reset_extended();
+    bool send_extended(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
+    bool is_added(int32_t id) const { return id >= 0 && (size_t) id < added_.size() && added_[(size_t) id] != 0; }
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
-    const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
-    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
-    const int32_t* col_of_ = nullptr;
+    uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed and context rows
+    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables)
+    int32_t* col_of_ = nullptr;
+    int32_t* ctx_ids_ = nullptr;
+    int listed_rows_ = 0;
+    bool send_vocab(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
     void* lane1_taps_host_ = nullptr;   // mapped pinned host taps for lane 1
@@ -297,7 +354,7 @@ private:
         int rows = 0;          // tap rows capacity
         int scratch_rows = 0;  // per-call scratch rows (chunked when < rows)
         int kv_rows = 0;   // rows of kb and vb
-        float* taps = nullptr;
+        uint16_t* taps = nullptr;
         void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows
         float *ctx = nullptr, *kb = nullptr, *vb = nullptr;   // kb / vb: the K and V rows of kv_layers' layers at once
         int32_t* pos3 = nullptr;
@@ -307,6 +364,7 @@ private:
     };
     static constexpr int kStages = 4;
     Lane lane_[2];
+    bool device_taps(Lane& ln, const uint16_t* taps, int row0, int n, cudaStream_t s, const uint16_t*& rows, std::string& err);
     int kv_layers(const Lane& ln, int T) const;
     void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
     cudaStream_t own_ = nullptr;   // lane 1's stream
@@ -320,6 +378,7 @@ private:
     float* selh_ = nullptr;
     float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
     bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
+    float* pair_weight_ = nullptr;   // DFlash 2 selector weight by depth, shared by all slots
     float* pairs_ = nullptr;    // candidate_path's pair scores
     void* hq_ = nullptr;
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
@@ -328,6 +387,17 @@ private:
     // the draft vocabulary: position p of the head's list is token map[p]: the base list, the context rows (a ring), -1 padding
     FileRange vocab_;
     Dflash2VocabMap vocab_map_;
+    // optional widened solo draft vocabulary (base + added tier + context rows), activated on recent added-tier anchors
+    int32_t* extended_map_ = nullptr;
+    void* extended_screen_ = nullptr;
+    int64_t extended_base_ = 0, extended_rows_ = 0;
+    std::vector<uint8_t> added_;
+    std::vector<DraftCoverage> coverage_;
+    Dflash2CtxRows ext_ctx_;
+    std::mutex ext_ctx_mu_;
+    int32_t* ext_stage_ = nullptr;
+    cudaEvent_t ext_stage_done_ = nullptr;
+    bool ext_stage_pending_ = false;
     std::mutex from_mu_;                ///< guards from_, the per-session ring floor: the serving thread (slot ops, decode
                                         ///< windows) and the prompt-read thread both RMW it for the same session, and a
                                         ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was
@@ -362,11 +432,31 @@ private:
     cudaStream_t scratch_stream_ = nullptr;
     // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;
+    bool df2_swiglu_fuse_on_ = true;
     bool batch_warmed_ = false;
+    bool solo_graph_warned_ = false;
     bool graph_position_ok(int sess, int64_t pos, int block);
     Dflash2GraphCache graph_cache_;
-    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs (+1 slot for extended head)
     bool graphs_ = true;
+
+    // Opt-in tap/logit shard dumper (--exp tap_dump=DIR) and per-step parity dumper (--exp df2_parity_dump=DIR)
+    bool dumps_armed_ = false;
+    std::string tap_dump_dir_;
+    int tap_dump_topk_ = 16;
+    int64_t tap_dump_shard_tokens_ = 262144;
+    bool tap_dump_exact_head_ = false;
+    Dflash2TapShardWriter tap_writer_;
+    std::vector<float> tap_stage_f32_;
+    std::vector<int32_t> tap_topk_ids_;
+    std::vector<uint16_t> tap_topk_logits_;
+
+    std::string parity_dir_;
+    int parity_max_steps_ = 0;
+    int parity_steps_dumped_ = 0;
+    std::mutex parity_mu_;
+    std::vector<Dflash2ParityShadow> parity_shadow_;
+    std::vector<Dflash2ParityIndexEntry> parity_index_;
 };
 
 }  // namespace basalt::core

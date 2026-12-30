@@ -14,8 +14,21 @@ Flow SessionRequest::admit_room() {
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
+    int64_t prompt_tokens = 0;
+    if (!rt_.pool_idle(b, b != 0).empty()) {
+        int64_t reused = admit_reused_;
+        if (reused < 0) {
+            if (ids32.size() != ids.size()) ids32.assign(ids.begin(), ids.end());
+            const int active = rt_.active_slot();
+            rt_.set_active(b);
+            reused = held_tokens(&runtime_.park_keep);
+            rt_.set_active(active);
+        }
+        prompt_tokens = std::max<int64_t>(0, n - reused);
+    }
     mark_first_phase(FirstTokenTiming::Other);
-    const basalt::model::Result r = batch ? rt_.pool_admit(b, want) : rt_.pool_back(b, want, b != 0);
+    const basalt::model::Result r =
+        batch ? rt_.pool_admit(b, want, prompt_tokens) : rt_.pool_back(b, want, b != 0, false, prompt_tokens);
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;
@@ -40,18 +53,23 @@ Flow SessionRequest::admit_room() {
 }
 
 // The most of this prompt that a conversation held here covers, as restore() will look for it: the session's own (or its
-// slot's) and its checkpoints, the other slots' where they can be copied, the parked ones and the stored ones.
-int64_t SessionRequest::held_tokens() {
+// slot's) and its checkpoints, the other slots' where they can be copied, the parked ones and the stored ones. `source`
+// gets the slot it would be copied from (-1: none).
+int64_t SessionRequest::held_tokens(int* source) {
+    if (source != nullptr) *source = -1;
     if (runtime_.o.prompt_cache <= 0) return 0;
     const uint64_t adapter = adapter_wanted();
     const int own = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
     int64_t most = 0;
+    int from = -1;
     const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from) {
         if ((int64_t) held.size() > most && starts_with(held, imgs) &&
-            (copied_from < 0 || runtime_.slot_copy_possible(copied_from, (int64_t) held.size())))
+            (copied_from < 0 || runtime_.slot_copy_possible(copied_from, (int64_t) held.size()))) {
             most = (int64_t) held.size();
+            from = copied_from;
+        }
     };
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
         for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from);
@@ -67,10 +85,13 @@ int64_t SessionRequest::held_tokens() {
         if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b);
         chain(sl.checks, mine ? -1 : b);
     }
-    most = std::max(most, runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens);
+    int64_t tiers = 0;
+    if (runtime_.conversations)
+        tiers = runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens;
     if (runtime_.disk.enabled())
-        most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
-    return most;
+        tiers = std::max(tiers, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
+    if (source != nullptr && tiers <= most) *source = from;   // restore() takes a slot's start before an equal parked one
+    return std::max(most, tiers);
 }
 
 // The refusal of a request that names pictures a read from `from` on needs the rows of: their places, for the server to
@@ -224,6 +245,17 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::next;
         }
     }
+    // Keep the last partial text window for the first draw on lone GEN requests when wide linear copy windows
+    // are active. Do not cross checkpoints, mix media, defer a batch admission, or shift per-row histories.
+    if (to == n - 1 && to > at && !batch_first && runtime_.admit_slot < 0 && !rt_.batch_running() &&
+        blocks_.empty() && !part_checkpoint(to) && !hist_n && max_new > 0 && !req_bias_present && !req_decode_only &&
+        ppl == nullptr && max_verify_window() > rt_.session().max_window()) {
+        const int tail = rt_.session().solo_prompt_tail(n - at);
+        if (tail > 1 && tail <= max_verify_window() && tail <= n - at) {
+            to = fold_p0 = n - tail;
+            if (to == at) return Flow::proceed;
+        }
+    }
     int fw = rt_.session().prompt_fold_window();
     const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
     if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
@@ -300,7 +332,9 @@ Flow SessionRequest::read_to(int64_t to) {
                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
-    const bool one_part = part_end - part_from < rt_.session().prefill_between_min_rows();
+    if (!rt_.batch_running()) runtime_.burst_held = 0;
+    const bool one_part = part_end - part_from < rt_.session().prefill_between_min_rows() ||
+                          prompt_burst_whole(rt_.bs, n - 1 - at, runtime_.burst_held, rt_.session().prefill_burst_rows());
     bool on_grid = false, between = false, ran = false;   // the last text chunk's
     Clock::time_point chunk_start{};
     while (at < to) {
@@ -457,6 +491,7 @@ Flow SessionRequest::read_to(int64_t to) {
             }
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
+                runtime_.burst_held += end - at;
                 at = end;
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
@@ -683,6 +718,15 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
     mark_first_phase(FirstTokenTiming::PromptEnd);
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
+        if (join_read_tail(at, to, n, fw, max_new) && !req_decode_only && !batch_first && read_from == 0 &&
+            runtime_.o.prompt_cache == 0 && runtime_.o.batch == 1 && req_sp.greedy && req_logprobs < 0 &&
+            !ppl && req_score < 0 && !req_bias_present && runtime_.req_imgs.empty() && !script_guard.on && (!gguard || !gguard->on()) &&
+            s->fold_read_tail(ids32.data() + at, keep)) {
+            // The first decode window will commit these prompt rows and emit only its last pick.
+            fold_p0 = at;
+            at = to;
+            return Flow::proceed;
+        }
         basalt::model::DecodeRequest d;
         d.tokens = ids32.data() + at;
         d.n_tokens = keep;

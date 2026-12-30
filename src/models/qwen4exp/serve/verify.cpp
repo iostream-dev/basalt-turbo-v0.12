@@ -52,6 +52,7 @@ basalt::core::Verifier & Engine::stage_verb(int st) { return st == 0 ? ver_b : s
 int Engine::init_verify() {
 
     d_hist = nullptr;
+    hist_pin = nullptr;
     hist_stage = std::vector<int32_t>(kHistSlots, -1);
     hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
     if (const basalt::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
@@ -68,6 +69,13 @@ int Engine::init_verify() {
     if (!fixed_experts(vh, 0)) return 1;
 
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
+    if (last_st == nullptr && n_stages == 1) {
+        const basalt::core::OnDevice on_h(hist_dev);
+        if (cudaHostAlloc((void**) &hist_pin, kHistSlots * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            hist_pin = nullptr;
+        }
+    }
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_batch_on = pipe_batch_want && n_stages == 2;
     pipe_reserve_held_ = pipe_batch_on;
@@ -212,8 +220,13 @@ int Engine::init_verify() {
         o.spec == basalt::kernels::kGlueMaxT && (o.mtp_max_t == 0 || o.mtp_max_t == o.spec) &&
         (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
         ver.enable_series();
+    const bool mtp_wide = mtp_on && !df_on && !dm_on && basalt::core::exp_flag("mtp_wide_copy", 0) != 0;
+    ver.set_wide_copies(((df_on && !dm_on) || mtp_wide) && o.linear_rows >= basalt::kernels::kDecMaxT &&
+                        o.suffix_draft > 0 && stages.empty() && !multi_gpu && !tp.active &&
+                        !peer.valid() && xpeers.empty() &&
+                        basalt::core::exp_flag("df2_chain", 0) == 0 && basalt::core::exp_flag("df2_tree", 0) == 0);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
-                  err, segment, single) ||
+                  err, segment, single, df_on ? &dflash2 : nullptr) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
@@ -245,8 +258,8 @@ int Engine::init_verify() {
             sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets,
                                 dflash2.config().hc_mean);
         } else {
-            auto alloc_mapped_taps = [&](size_t bytes, float*& dev_out) -> bool {
-                float* host = nullptr;
+            auto alloc_mapped_taps = [&](size_t bytes, uint16_t*& dev_out) -> bool {
+                uint16_t* host = nullptr;
                 if (cudaHostAlloc((void**) &host, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                     basalt::log::error("basalt serve", "dflash2: layer-split tap allocation failed");
                     return false;
@@ -260,14 +273,14 @@ int Engine::init_verify() {
                 df_tap_hosts.push_back(host);
                 return true;
             };
-            const size_t dec_bytes = (size_t) ver.max_t() * (size_t) dflash2.tap_ld() * sizeof(float);
+            const size_t dec_bytes = (size_t) ver.max_t() * (size_t) dflash2.tap_ld() * sizeof(uint16_t);
             if (!alloc_mapped_taps(dec_bytes, df_tap_dev[0])) return 1;
             if (pipe_batch_on && !alloc_mapped_taps(dec_bytes, df_tap_dev[1])) return 1;
             for (int st = 0; st < n_stages; ++st) {
                 const basalt::core::OnDevice on(st == 0 ? 0 : stages[(size_t) st - 1]->dev);
                 stage_ver(st).set_dflash2_taps(df_tap_dev[0], dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
             }
-            const size_t pf_bytes = (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) dflash2.tap_ld() * sizeof(float);
+            const size_t pf_bytes = (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) dflash2.tap_ld() * sizeof(uint16_t);
             df_pf_tap_dev.assign((size_t) n_stages, nullptr);
             for (int st = 0; st < n_stages; ++st)
                 if (!alloc_mapped_taps(pf_bytes, df_pf_tap_dev[(size_t) st])) return 1;

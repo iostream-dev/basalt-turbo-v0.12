@@ -12,11 +12,36 @@ Output : an ordered list of ``EncodeSegment`` -- each a chunk of text tagged wit
 
 from __future__ import annotations
 
-import copy
+from collections import OrderedDict
 import json
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, TypeAlias
+
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
+_TOOL_JSON_CACHE: OrderedDict[str, str] = OrderedDict()
+_TOOL_JSON_CACHE_MAX = 256
+_TOOL_JSON_LOCK = threading.Lock()
+
+
+def _cached_tool_json(tool: dict) -> str:
+    """Serialize a tool definition identically to `json.dumps(tool, ensure_ascii=False)` with a bounded LRU cache."""
+    if type(tool) is not dict:
+        return _JSON_ENCODE(tool)
+    key = repr(tool)
+    with _TOOL_JSON_LOCK:
+        cached = _TOOL_JSON_CACHE.get(key)
+        if cached is not None:
+            _TOOL_JSON_CACHE.move_to_end(key)
+            return cached
+    encoded = _JSON_ENCODE(tool)
+    with _TOOL_JSON_LOCK:
+        _TOOL_JSON_CACHE[key] = encoded
+        _TOOL_JSON_CACHE.move_to_end(key)
+        if len(_TOOL_JSON_CACHE) > _TOOL_JSON_CACHE_MAX:
+            _TOOL_JSON_CACHE.popitem(last=False)
+    return encoded
 
 __all__ = ["EncodeSegment", "Qwen4ChatEncoder"]
 
@@ -26,6 +51,13 @@ IM_END = "<|im_end|>"
 TOOL_CALL_O, TOOL_CALL_C = "<tool_call>", "</tool_call>"
 TOOL_RESP_O, TOOL_RESP_C = "<tool_response>", "</tool_response>"  # no longer in use
 THINK_O, THINK_C = "<think>", "</think>"
+_IM_START_SYS = f"{IM_START}system\n"
+_IM_START_USER = f"{IM_START}user\n"
+_IM_START_ASST = f"{IM_START}assistant\n"
+_IM_START_TOOL = f"{IM_START}tool\n"
+_IM_END_NL = f"{IM_END}\n"
+_NL_IM_END_NL = f"\n{IM_END}\n"
+_TOOL_CALL_O_NL = f"{TOOL_CALL_O}\n"
 # vision / audio delimiters
 VISION_START, VISION_END, IMAGE_PAD, VIDEO_PAD = (
     "<|vision_start|>",
@@ -41,7 +73,7 @@ ReasoningEffortType: TypeAlias = (
 )  # allowd reasoning effort values
 
 
-@dataclass
+@dataclass(slots=True)
 class EncodeSegment:
     """One contiguous chunk of the rendered conversation.
 
@@ -176,22 +208,28 @@ class Qwen4ChatEncoder:
         if preserve_thinking is None:
             preserve_thinking = True
 
-        msgs = copy.deepcopy(messages)
-
-        for m in msgs:
+        msgs: list[dict] = []
+        supported_roles = self.SUPPORTED_ROLES
+        for orig in messages:
+            m = orig
             # `developer` role is rendered as a system turn
             if m.get("role") == "developer":
+                m = dict(m)
                 m["role"] = "system"
 
-            if m["role"] not in self.SUPPORTED_ROLES:
+            if m["role"] not in supported_roles:
                 raise ValueError(
-                    f"unsupported message role: {m['role']!r}, expected {self.SUPPORTED_ROLES}"
+                    f"unsupported message role: {m['role']!r}, expected {supported_roles}"
                 )
 
             # reasoning content could be passed as `reasoning`
             if "reasoning_content" not in m and "reasoning" in m:
+                if m is orig:
+                    m = dict(m)
                 m["reasoning_content"] = m["reasoning"]
                 del m["reasoning"]
+
+            msgs.append(m)
 
         if not preserve_thinking:
             # A tool or system message does not begin a new user task. With no user turn,
@@ -204,9 +242,10 @@ class Qwen4ChatEncoder:
                 ),
                 -1,
             )
-            for i, m in enumerate(msgs):
-                if i < last_user and m.get("role") == "assistant":
-                    m["reasoning_content"] = []
+            for i in range(last_user):
+                m = msgs[i]
+                if m.get("role") == "assistant":
+                    msgs[i] = dict(m, reasoning_content=[])
 
         if self.reorder_tool_results:
             msgs = self._reorder_tool_results(msgs)
@@ -328,14 +367,14 @@ class Qwen4ChatEncoder:
                 )
 
         if add_generation_prompt:
-            self._sp(segs, f"{IM_START}assistant\n", "gen", trainable=False)
+            segs.append(EncodeSegment(_IM_START_ASST, True, False, "gen"))
             # Adaptive mode: the next token may be </think> (no reasoning) or
             # ordinary reasoning content. With thinking off (reasoning_effort ==
             # "off"), pre-fill the empty think block. There is deliberately no
             # padding newline.
-            self._sp(segs, THINK_O, "gen", trainable=False)
+            segs.append(EncodeSegment(THINK_O, True, False, "gen"))
             if reasoning_effort == "off":
-                self._sp(segs, THINK_C, "gen", trainable=False)
+                segs.append(EncodeSegment(THINK_C, True, False, "gen"))
         return segs
 
     def _sp(self, segs, text, tag, trainable=False):
@@ -355,119 +394,110 @@ class Qwen4ChatEncoder:
         )
 
     def _render_system(self, segs, m, tools_norm):
-        self._sp(segs, f"{IM_START}system\n", "sys/role")
+        segs.append(EncodeSegment(_IM_START_SYS, True, False, "sys/role"))
         content = m.get("content")
-        content_segs: list[EncodeSegment] = []
-        self._render_content(content_segs, content, "sys/content", trainable=False)
-        segs.extend(content_segs)
+        start = len(segs)
+        self._render_content(segs, content, "sys/content", trainable=False)
         if tools_norm:
             # Zero-text cache anchors must not introduce a separator.
-            if any(s.text for s in content_segs):
-                self._sp(segs, "\n\n", "sys/sep")
+            if any(segs[j].text for j in range(start, len(segs))):
+                segs.append(EncodeSegment("\n\n", True, False, "sys/sep"))
             self._render_tools_block(segs, tools_norm)
-        self._sp(segs, f"{IM_END}\n", "sys/role")
+        segs.append(EncodeSegment(_IM_END_NL, True, False, "sys/role"))
 
     def _render_user(self, segs, m):
-        self._sp(segs, f"{IM_START}user\n", "user/role")
+        segs.append(EncodeSegment(_IM_START_USER, True, False, "user/role"))
         self._render_content(segs, m.get("content"), "user/content", trainable=False)
-        self._sp(segs, f"{IM_END}\n", "user/role")
+        segs.append(EncodeSegment(_IM_END_NL, True, False, "user/role"))
 
     def _render_tool(self, segs, m):
-        self._sp(segs, f"{IM_START}tool\n", "tool/role")
+        segs.append(EncodeSegment(_IM_START_TOOL, True, False, "tool/role"))
         self._render_content(segs, m.get("content"), "tool/content", trainable=False)
         # Association IDs and legacy <tool_response> wrappers are not rendered.
-        self._sp(segs, f"\n{IM_END}\n", "tool/role")
+        segs.append(EncodeSegment(_NL_IM_END_NL, True, False, "tool/role"))
 
     def _render_assistant(self, segs, m, *, thinking_off=False):
-        self._sp(segs, f"{IM_START}assistant\n", "asst/role", trainable=False)
+        segs.append(EncodeSegment(_IM_START_ASST, True, False, "asst/role"))
         content = m.get("content")
         reasoning = m.get("reasoning_content")
-        tool_calls = m.get("tool_calls") or []
-
-        # render the content block (text and/or images) into its own segment list
-        content_block: list[EncodeSegment] = []
-        self._render_content(content_block, content, "asst/content", trainable=True)
-
-        # Canonicalize only the outer data-text boundaries of the content field,
-        # stopping at the first media/control segment. Generation-time trailing
-        # or leading whitespace on a historical turn would otherwise re-encode to
-        # a different token run and drift the prefix the cache keyed on.
-        # Internal whitespace, media and tool arguments are untouched. Emptied
-        # segments are kept: there may be cache boundary/breakpoint flags which still
-        # describe real content-part boundaries at the trimmed offsets.
-        for segment in content_block:
-            if not segment.text:
-                continue
-            if segment.allow_special:
-                break
-            segment.text = segment.text.lstrip()
-            if segment.text:
-                break
-        for segment in reversed(content_block):
-            if not segment.text:
-                continue
-            if segment.allow_special:
-                break
-            segment.text = segment.text.rstrip()
-            if segment.text:
-                break
+        tool_calls = m.get("tool_calls")
 
         # Every historical assistant turn has exactly one tight think block.
         # Empty reasoning is ``<think></think>``. Normalize the reasoning's outer
         # whitespace just as for content, so the think block is stable across
         # re-encodes of the same history.
-        reasoning_text = self._reasoning_to_text(reasoning).strip()
+        if reasoning is None:
+            reasoning_text = ""
+        elif type(reasoning) is str:
+            reasoning_text = reasoning.strip()
+        else:
+            reasoning_text = self._reasoning_to_text(reasoning).strip()
+
         # Match compat's generation region: prefilled think tags carry no loss.
-        self._sp(segs, THINK_O, "asst/think", trainable=False)
-        self._dt(
-            segs,
-            reasoning_text,
-            "asst/think",
-            trainable=True,
-        )
-        self._sp(
-            segs, THINK_C, "asst/think",
-            trainable=not (thinking_off and not reasoning_text),
+        segs.append(EncodeSegment(THINK_O, True, False, "asst/think"))
+        if reasoning_text:
+            segs.append(EncodeSegment(reasoning_text, False, True, "asst/think"))
+        segs.append(
+            EncodeSegment(
+                THINK_C, True, not (thinking_off and not reasoning_text), "asst/think"
+            )
         )
 
-        # Append calls directly after the normalized content. Internal content
-        # whitespace and tool-argument values remain unchanged.
-        if content_block:
-            segs.extend(content_block)
-        for tc in tool_calls:
-            segs.extend(self._tool_call_segments(tc, trainable=True))
+        # Canonicalize only the outer data-text boundaries of the content field,
+        # stopping at the first media/control segment. Emptied segments are kept.
+        if type(content) is str:
+            if content:
+                segs.append(EncodeSegment(content.strip(), False, True, "asst/content"))
+        elif content is not None:
+            content_block: list[EncodeSegment] = []
+            self._render_content(content_block, content, "asst/content", trainable=True)
+            for segment in content_block:
+                if not segment.text:
+                    continue
+                if segment.allow_special:
+                    break
+                segment.text = segment.text.lstrip()
+                if segment.text:
+                    break
+            for segment in reversed(content_block):
+                if not segment.text:
+                    continue
+                if segment.allow_special:
+                    break
+                segment.text = segment.text.rstrip()
+                if segment.text:
+                    break
+            if content_block:
+                segs.extend(content_block)
 
-        self._sp(segs, IM_END, "asst/role", trainable=True)
-        self._sp(segs, "\n", "asst/role", trainable=False)
+        # Append calls directly after the normalized content.
+        if tool_calls:
+            for tc in tool_calls:
+                self._append_tool_call_segments(segs, tc, trainable=True)
+
+        segs.append(EncodeSegment(IM_END, True, True, "asst/role"))
+        segs.append(EncodeSegment("\n", True, False, "asst/role"))
+
+    def _append_tool_call_segments(self, segs: list[EncodeSegment], tc: dict, *, trainable: bool) -> None:
+        name, arguments = self._tc_fields(tc)
+        if type(arguments) is dict:
+            pairs = arguments.items()
+        else:
+            pairs = self._normalize_arguments(arguments)
+        body = [f"<function={name}>\n"]
+        as_text = self._as_text
+        add = body.append
+        for k, v in pairs:
+            add(f"<parameter={as_text(k)}>\n{as_text(v)}\n</parameter>\n")
+        add("</function>\n")
+        segs.append(EncodeSegment(_TOOL_CALL_O_NL, True, trainable, "tc/open"))
+        segs.append(EncodeSegment("".join(body), False, trainable, "tc/body"))
+        segs.append(EncodeSegment(TOOL_CALL_C, True, trainable, "tc/close"))
 
     def _tool_call_segments(self, tc: dict, *, trainable: bool) -> list[EncodeSegment]:
-        name, arguments = self._tc_fields(tc)
-        pairs = self._normalize_arguments(arguments)
-        # TOOL_CALL_O / TOOL_CALL_C are real control tokens and therefore hard
-        # tokenizer boundaries. Everything between them is ordinary XML-ish text.
-        # Keep that whole body in one data segment so its token IDs are exactly
-        # those obtained by continuously tokenizing the rendered text. Splitting
-        # ``<function=``, ``name`` and ``>`` into separate data segments creates
-        # impossible-to-reproduce BPE boundaries, e.g. ``=`` + ``bash`` instead
-        # of ``=b`` + ``ash`` for ``<function=bash>``.
-        # Tool call content is ordinary data without protocol-level anti-injection.
-        body = ["<function=", name, ">\n"]
-        for k, v in pairs:
-            body.extend(
-                (
-                    "<parameter=",
-                    self._as_text(k),
-                    ">\n",
-                    self._as_text(v),
-                    "\n</parameter>\n",
-                )
-            )
-        body.append("</function>\n")
-        return [
-            EncodeSegment(f"{TOOL_CALL_O}\n", True, trainable, "tc/open"),
-            EncodeSegment("".join(body), False, trainable, "tc/body"),
-            EncodeSegment(TOOL_CALL_C, True, trainable, "tc/close"),
-        ]
+        out: list[EncodeSegment] = []
+        self._append_tool_call_segments(out, tc, trainable=trainable)
+        return out
 
     @staticmethod
     def _tool_call_id_index(tool_calls: Any) -> dict[str, tuple[int, Any]]:
@@ -594,9 +624,20 @@ class Qwen4ChatEncoder:
 
     @staticmethod
     def _as_text(v: Any) -> str:
+        tv = type(v)
+        if tv is str:
+            return v
+        if tv is int:
+            return str(v)
+        if v is True:
+            return "true"
+        if v is False:
+            return "false"
+        if v is None:
+            return "null"
         if isinstance(v, str):
             return v
-        return json.dumps(v, ensure_ascii=False)
+        return _JSON_ENCODE(v)
 
     @classmethod
     def _reasoning_to_text(cls, reasoning: Any) -> str:
@@ -635,7 +676,7 @@ class Qwen4ChatEncoder:
             "tools/prose",
         )
         for t in tools_norm:
-            self._dt(segs, json.dumps(t, ensure_ascii=False), "tools/schema")
+            self._dt(segs, _cached_tool_json(t), "tools/schema")
             self._sp(segs, "\n", "tools/sep")
         self._sp(
             segs,

@@ -3,19 +3,23 @@
 #include "session_runtime.hpp"
 #include "park_mount.hpp"
 
+#include <future>
+
 namespace basalt::program::serve {
 
 void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
     forced_ = 0;
     n_draft_ = 0;
+    n_draft_neural_ = 0;
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_lookup_window(), 0);
-    if (rt_.sfx && (!in_slot || solo_req))
+    sbuf_.assign((size_t) std::max(max_lookup_window(), rt_.session().solo_copy_window()), 0);
+    wide_copy_ = basalt::spec::WideCopy();
+    if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
 
@@ -34,7 +38,9 @@ void SessionRequest::decode_stats_begin() {
 int SessionRequest::draft_window() {
     if (n_draft_ > 0 && conf_[0] > 1.5f)
         return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
-    const int T = rt_.policy->window(conf_.data(), n_draft_);
+    const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
+    const int T = sampled_req ? rt_.policy->window_with_tail(conf_.data(), n_draft_neural_, n_draft_)
+                              : rt_.policy->window(conf_.data(), n_draft_);
     return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
 }
 
@@ -51,14 +57,40 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room);
-    const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
-        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
+    const int lookup_cap = std::max(max_lookup_window(), rt_.session().solo_copy_window());
+    const bool wide = rt_.session().solo_copy_window() > max_window();
+    const int64_t available = std::min<int64_t>(room, max_new - produced_n);
+    const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
+    const bool sampled_req = !greedy;
+    const bool constrained = ppl != nullptr || (gguard && gguard->on());
+    // sampled or constrained: as wide as this request's own copies have earned (a replay keeps its verifier's width)
+    int copy_cap = 0, series_cap = 0;
+    if ((!greedy || constrained) && ppl == nullptr && lookup_cap > neural && available > neural) {
+        int32_t next = 0;   // propose() names the match behind the tail, and answers the same when asked for more
+        if (rt_.sfx->propose(1, &next) > 0) copy_cap = wide_copy_.cap(max_window(), lookup_cap, rt_.sfx->last_match());
+        series_cap = wide_copy_.series_cap(max_window(), lookup_cap);
+    }
+    const auto rows = [&](int cap) {
+        int r = basalt::spec::SuffixDrafter::lookup_rows(neural, lookup_cap, available, greedy, constrained, cap);
+        if (wide && r > neural) {
+            const int tile = basalt::spec::SuffixDrafter::copy_tile(r, lookup_cap);
+            r = tile > 0 ? tile : neural;
+        }
+        return r;
+    };
+    const int most = rows(copy_cap), series_rows = rows(series_cap);
     if (most < 2) return;
-    if (most > neural) {
+    if (series_rows > neural) {
         const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
-        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_, fields);
+        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, series_rows, sbuf_.data(),
+                                                  sampled_req ? nullptr : drafts_.data(), sampled_req ? 0 : n_draft_, fields);
         if (series > 0) {
-            T = series + 1;
+            int t = series + 1;
+            if (wide && t > neural) {
+                const int tile = basalt::spec::SuffixDrafter::copy_tile(t, lookup_cap);
+                t = tile > 0 ? tile : neural;
+            }
+            T = t;
             from_sfx = true;
             return;
         }
@@ -67,11 +99,20 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
-    if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
-                                                    : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+    if (k <= 0 || !basalt::spec::SuffixDrafter::lookup_adopt_allowed(
+                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) return;
+    const bool sampled = sampled_copies();
+    const bool parts = !sampled_req && is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
+    const int neural_n = sampled_req ? std::min(n_draft_neural_, n_draft_) : n_draft_;
+    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled, parts)
+                                                       : rt_.policy->choose_window(conf_.data(), neural_n, k, sfx_match, sampled, sampled_req);
     if (pk.lookup) {
-        T = std::min(pk.t, most);
+        int t = std::min(pk.t, most);
+        if (wide && t > neural && t > max_lookup_window()) {
+            const int tile = basalt::spec::SuffixDrafter::copy_tile(t, lookup_cap);
+            t = tile > 0 ? tile : neural;
+        }
+        T = t;
         from_sfx = true;
     }
 }
@@ -86,7 +127,7 @@ int SessionRequest::grammar_extend_limit(int n_in, bool from_sfx, int sfx_match)
     int lim = 0;
     double joint = 1.0;
     for (; lim < n_in; ++lim) {
-        joint *= from_sfx ? rt_.policy->lookup_rate(sfx_match) : rt_.policy->chance_rate(conf_[(size_t) lim]);
+        joint *= from_sfx ? rt_.policy->lookup_rate(sfx_match, sampled_copies()) : rt_.policy->chance_rate(conf_[(size_t) lim]);
         if (joint < 0.60) break;
     }
     return lim;
@@ -112,7 +153,7 @@ int SessionRequest::before_window(int T, int64_t at) {
 }
 
 int32_t* SessionRequest::history_stage() {
-    // A greedy lookup can feed more rows than a neural window. Each input row needs its own penalty history.
+    // A wide lookup can feed more rows than a neural window. Each input row needs its own penalty history.
     history_.resize(window.size() * hist_n);
     return history_.data();
 }
@@ -198,14 +239,16 @@ void SessionRequest::window_timing(int T, int a, bool from_sfx, Clock::time_poin
 
 void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
     if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
+    if (!req_sp.greedy || (gguard && gguard->on()))
+        wide_copy_.observe(max_window(), std::max(max_lookup_window(), solo_copy_window()), from_sfx, sfx_match, T, a);
     const basalt::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
     if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms);
     if (!from_grammar) {
-        if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
+        if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms, sampled_copies());
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
     } else {
-        rt_.policy->observe_cost(T, ms);
+        if (T <= basalt::spec::DraftPolicy::kMaxT) rt_.policy->observe_cost(T, ms);   // a longer series says nothing about its cost
         if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural)
             rt_.policy->observe_chances(window_conf_.data(), n_neural + 1, std::min(a, n_neural));
     }
@@ -217,6 +260,52 @@ Flow SessionRequest::decode() {
     const Flow flow = decode_loop(*this);
     rt_.finish_park_prefault(true);
     return flow;
+}
+
+// Beside decoding slots the read runs on a worker while this thread runs their windows, as beside a disk-tier write
+// (write_beside). The worker touches host memory and the store only; everything else stays on this thread.
+Flow SessionRequest::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t bytes, bool in_files,
+                               basalt::core::SavedConversation& out, std::string& error, bool& ok) {
+    const int active = rt_.active_slot();
+    if (!rt_.batch_running() || ((size_t) active < runtime_.bs.size() && runtime_.bs[(size_t) active].active))
+        return Request::load_disk(m, bytes, in_files, out, error, ok);
+    runtime_.disk.touch(m);   // the load holds the entry once it has begun; until then the windows evict it last
+    // What the windows park in RAM leaves room for the image being read.  A chain they would trim keeps the checkpoint
+    // this request may resume from until the read is in.
+    struct Held {
+        Runtime& rt;
+        const bool checks_read;
+        ~Held() { rt.restore_reserved = 0; rt.checks_read = checks_read; }
+    } held{runtime_, runtime_.checks_read};
+    runtime_.restore_reserved = bytes;
+    runtime_.checks_read = true;
+    bool failed = false;
+    {
+        // the future's end waits for the worker, so it never outlives what it reads and writes
+        const uint64_t start = runtime_.disk.landed();   // before the worker: bytes it lands at once are counted too
+        std::future<bool> read = std::async(std::launch::async, [&] {
+            return runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+        });
+        uint64_t seen = start;
+        do {
+            // a STOP ends no running slot: its windows go on, as beside a prompt chunk
+            if (!failed && (rt_.read_window_ready() || rt_.beside_window_ready())) {
+                failed = !rt_.next_batch_window();
+                basalt::core::progress_beat();
+            } else {
+                read.wait_for(std::chrono::milliseconds(1));
+            }
+            // only what moved counts as progress: a read that hangs is the stall watchdog's
+            if (const uint64_t now = runtime_.disk.landed(); now != seen) {
+                seen = now;
+                runtime_.restore_reserved = bytes - std::min(bytes, seen - start);   // the rest is gone from free RAM already
+                basalt::core::progress_beat();
+            }
+        } while (read.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
+        ok = read.get();
+    }
+    if (failed || !rt_.drain_split_pipeline()) return Flow::error;
+    return Flow::proceed;
 }
 
 Flow SessionRequest::make_room() {
@@ -268,8 +357,10 @@ Flow SessionRequest::set_sampling() {
 }
 
 void SessionRequest::slot_init(BSlot& sl) {
+    sl.n_dr_neural = 0;
     if (!batch_first && n_draft_ > 0) {
         sl.n_dr = std::min(n_draft_, (int) std::size(sl.dr));
+        sl.n_dr_neural = std::min(n_draft_neural_, sl.n_dr);
         std::copy_n(drafts_.data(), sl.n_dr, sl.dr);
         std::copy_n(conf_.data(), sl.n_dr, sl.dprob);
     }
@@ -280,6 +371,7 @@ void SessionRequest::slot_init(BSlot& sl) {
                                                                (size_t) runtime_.o.max_context + 4096,
                                                                rt_.lookup_fill_cap());
     sl.sbuf = std::move(sbuf_);
+    sl.wide_copy = wide_copy_;
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
 }
@@ -289,9 +381,13 @@ Flow SessionRequest::restore_image() {
     // a conversation stored by a build whose running state had another layout is read again, not mounted.
     // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
     // the restore below reports the pool's own refusal.
-    bool sized = rt_.running_state_fits(positions, incoming->live.state_a.size());
-    for (const ConvCheckpoint& c : incoming->checkpoints)
-        sized = sized && rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
+    // The parked branch can extend past the admitted prompt. Only restore_cells backs the slot that far.
+    const size_t fixed = rt_.session().fixed_running_bytes();
+    const auto fits = [&](const ConvCheckpoint& c) {
+        return fixed ? c.state_a.size() == fixed : rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
+    };
+    bool sized = fits(incoming->live);
+    for (const ConvCheckpoint& c : incoming->checkpoints) sized = sized && fits(c);
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);
@@ -306,7 +402,7 @@ Flow SessionRequest::restore_image() {
         } else if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
             // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
             // back to the cache for a later turn instead of being lost.
-            repark_refused(*rt_.conversations, incoming, rt_.bs.size());
+            repark_refused(*rt_.conversations, incoming, rt_.park_slots());
         } else {
             drop_incoming();
         }
@@ -325,6 +421,20 @@ void SessionRequest::retain_image() {
         if (rt_.o.conversation_cache_prefault_mib > 0) rt_.shed_park_pool();
         rt_.conversations->retain(std::move(incoming->kv), (int64_t) runtime_.live.size(), {}, &rt_.session());
     }
+}
+
+void SessionRequest::prompt_sfx_begin() {
+    const bool eligible = rt_.sfx && (!in_slot || solo_req) && !req_decode_only && max_new > 0 &&
+                          n - read_from >= 1024 && !ids32.empty();
+    const int32_t* const data = ids32.data();
+    const size_t count = ids32.size();
+    sfx_sync_.start(eligible, [this, data, count]() {
+        rt_.sfx->sync(data, count);
+    });
+}
+
+void SessionRequest::prompt_sfx_end() {
+    sfx_sync_.finish(ids32.size());
 }
 
 Flow SessionRequest::prompt_end() {

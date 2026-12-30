@@ -10,6 +10,11 @@ import socket
 import threading
 import time
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
 from serve.engine.process import WakeEvent
 
 
@@ -56,7 +61,7 @@ def _checked_max_tokens(req: dict, *keys: str) -> int:
 def _json_object(body: bytes) -> dict:
     """A request body as a JSON object: the body's own JSON error (a ValueError, its message as it was) or
     "send a JSON object" for JSON that is not an object."""
-    req = json.loads(body)
+    req = _orjson.loads(body) if _orjson is not None else json.loads(body)
     if not isinstance(req, dict):
         raise ValueError("send a JSON object")
     return req

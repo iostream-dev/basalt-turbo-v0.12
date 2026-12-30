@@ -1,6 +1,7 @@
 """The engine's slots: releasing one when its request is done, the batch's bookkeeping, holds, and picking a slot."""
 from __future__ import annotations
 
+import io
 import queue
 import threading
 import time
@@ -301,8 +302,10 @@ class EngineSlots:
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
         The engine answers at once, whatever it is doing. Returns (handle, tokens, owning generation)."""
         if isinstance(ids, PromptText):
-            body = ids.text
-            payload = f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}"
+            hw = ids.header_words()
+            body_bytes = ids.utf8_bytes()
+            header = f"PROMPT {len(body_bytes)}{hw}\n"
+            payload = (header, body_bytes, ids.text)
         else:
             payload = "PROMPTI" + (" img" if embeddings else "") + " " + ",".join(str(int(t)) for t in ids) + "\n"
         line, born = self._prompt_exchange(payload, expected_gen=expected_gen)
@@ -325,8 +328,20 @@ class EngineSlots:
                     if proc is not self.proc or getattr(self, "starting", False) or \
                             (expected_gen is not None and gen != expected_gen):
                         raise EngineDied("the engine restarted before this request's prompt was sent")
-                    proc.stdin.write(payload)
-                    proc.stdin.flush()
+                    if isinstance(payload, tuple):
+                        header, body_bytes, body_text = payload
+                        buf = getattr(proc.stdin, "buffer", None)
+                        if buf is not None and isinstance(buf, io.IOBase):
+                            proc.stdin.flush()
+                            buf.write(header.encode("utf-8"))
+                            buf.write(body_bytes)
+                            buf.flush()
+                        else:
+                            proc.stdin.write(header + body_text)
+                            proc.stdin.flush()
+                    else:
+                        proc.stdin.write(payload)
+                        proc.stdin.flush()
             except (OSError, ValueError, AttributeError):
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             silence = float(self.silence_s or 0)

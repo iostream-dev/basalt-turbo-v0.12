@@ -40,6 +40,14 @@ inline void count_look(uint16_t& looks) {
     if (looks < kLookCap) ++looks;
 }
 
+/// The stamp clock advances once per layer lookup. Give a burst of hits eight windows of extra weight.
+inline uint64_t recent_look_span(int n_layers) { return 8ull * n_layers; }
+
+/// A recent hit is worth two extra lookups for replacement only. Zero is an untouched slot.
+inline uint16_t look_score(uint16_t looks, uint64_t stamp, uint64_t now, uint64_t recent_span) {
+    return stamp && recent_span && now - stamp <= recent_span ? (uint16_t) (looks + 2) : looks;
+}
+
 /// With victims picked by use: whether a slot whose expert has `looks_a` lookups and was last used at `stamp_a` gives way
 /// before one with `looks_b` and `stamp_b`. Fewer lookups first; the one used longest ago among equals.
 inline bool yields_before(uint16_t looks_a, uint64_t stamp_a, uint16_t looks_b, uint64_t stamp_b) {
@@ -64,6 +72,12 @@ struct Homes {
     int ram = 0;    ///< pinned in RAM
     int file = 0;   ///< read from the pack
 };
+
+/// RAM shares the card's lookup history when enabled. A file cache on its own uses the CPU use boundary.
+inline int look_half_life(int victim_half_life, const Homes& homes, bool frozen) {
+    if (victim_half_life > 0) return victim_half_life;
+    return homes.file > 0 && homes.ram > 0 && !frozen ? kUseHalfLife : 0;
+}
 
 /// `main_slots`: what the main card can hold through a prompt at the full context; `peer_slots`: the room on the second
 /// card (0 without one); `ram_slots`: the room in RAM above the floor right now; `ram_cap`: the places per layer the
@@ -682,18 +696,92 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
     return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
 
-/// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
-/// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
-inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
-    int best = -1;
+/// Track the latest disagreement in one layer. Reward whichever rule would have
+/// kept the expert used first. A tie or no evidence favors recency.
+struct RamTrial {
+    int lru = -1, protected_pick = -1, score = 0;
+
+    void observe(const int32_t* ids, int k) {
+        if (lru < 0) return;
+        bool reused_lru = false, reused_protected = false;
+        for (int i = 0; i < k; ++i) {
+            reused_lru |= ids[i] == lru;
+            reused_protected |= ids[i] == protected_pick;
+        }
+        if (!reused_lru && !reused_protected) return;
+        score = std::clamp(score + (int) reused_lru - (int) reused_protected, -4, 4);
+        lru = protected_pick = -1;
+    }
+};
+
+/// Evict the oldest pinned expert outside the current lookup, ties to the lowest id.
+/// Give repeated lookups a bounded head start so a past hot set still ages out.
+/// Return -1 if no pinned expert qualifies.
+inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy,
+                       const uint16_t* looks = nullptr, uint64_t bonus = 0, RamTrial* trial = nullptr) {
+    int best = -1, lru = -1;
+    uint64_t oldest = 0;
     for (int e = 0; e < n_expert; ++e) {
         if (idx[e] < 0) continue;
         bool skip = false;
         for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
         if (skip) continue;
-        if (best < 0 || stamp[e] < stamp[best]) best = e;
+        if (trial && (lru < 0 || stamp[e] < stamp[lru])) lru = e;
+        const uint64_t extra = looks && looks[e] >= 2 ? bonus : 0;
+        const uint64_t score = stamp[e] + std::min(extra, UINT64_MAX - stamp[e]);
+        if (best < 0 || score < oldest) {
+            oldest = score;
+            best = e;
+        }
+    }
+    if (trial && lru != best) {
+        trial->lru = lru;
+        trial->protected_pick = best;
+        if (trial->score <= 0) return lru;
     }
     return best;
+}
+
+/// A returning home may also have to skip places still being read. Check that only for a better candidate.
+/// A null lookup history ranks by stamp alone, including when the caller supplies visit stamps.
+template <class CapFn, class Evictable>
+inline int pick_fitting_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                                      uint64_t now, uint64_t recent_span, uint64_t need_bytes, CapFn&& cap_of,
+                                      Evictable&& evictable) {
+    int best = -1;
+    uint16_t best_score = 0;
+    uint64_t best_cap = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0) continue;
+        const uint64_t cap = cap_of(idx[e]);
+        if (cap < need_bytes) continue;
+        const uint16_t score = looks ? look_score(looks[e], stamp[e], now, recent_span) : 0;
+        if (best >= 0) {
+            const bool tied = score == best_score && stamp[e] == stamp[best];
+            if (tied ? cap >= best_cap : !yields_before(score, stamp[e], best_score, stamp[best])) continue;
+        }
+        if (!evictable(e)) continue;
+        best = e;
+        best_score = score;
+        best_cap = cap;
+    }
+    return best;
+}
+
+/// For demand reads, protect every pick in the window. Break equal scores by age, then tightest fit, then id.
+template <class CapFn>
+inline int pick_fitting_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                                      const int* busy, int n_busy, uint64_t now, uint64_t recent_span,
+                                      uint64_t need_bytes, CapFn&& cap_of) {
+    const auto available = [&](int e) { return n_busy == 0 || std::find(busy, busy + n_busy, e) == busy + n_busy; };
+    return pick_fitting_victim_by_use(idx, stamp, looks, n_expert, now, recent_span, need_bytes, cap_of, available);
+}
+
+/// Uniform places all fit and have equal capacity.
+inline int pick_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                              const int* busy, int n_busy, uint64_t now, uint64_t recent_span) {
+    return pick_fitting_victim_by_use(idx, stamp, looks, n_expert, busy, n_busy, now, recent_span, 0,
+                                      [](int32_t) { return uint64_t{0}; });
 }
 
 }  // namespace basalt::core::policy

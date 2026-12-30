@@ -70,6 +70,13 @@ bool Prefill::Run::execute() {
         err = "tensor mode: prefill link is aborted and must be recovered before reuse";
         return false;
     }
+    // Start chunk 0's PLE gather before prompt setup and cuBLAS warmup so direct SSD reads overlap with both
+    // chunk 0's host preparation and layer 0.
+    if (ple_on && n > 0 && !(owner.should_stop && owner.should_stop())) {
+        ple_next = std::async(std::launch::async, [this] {
+            return ple_gather(0, 0, ple_next_err);
+        });
+    }
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
@@ -153,13 +160,18 @@ bool Prefill::Run::Chunk::execute() {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         if (!layer(l)) return false;
         if (c0 == 0) {   // this run's first chunk: c0 is the offset within it, pos0 the absolute one
-            static const bool per_layer = [] {
+            enum class CheckpointMode { Off, First, Layers };
+            static const CheckpointMode mode = [] {
                 const char* v = std::getenv("BASALT_PREFILL_CHECKPOINT");
-                return v != nullptr && std::string(v) == "layers";
+                if (v == nullptr || *v == '\0') return CheckpointMode::Off;
+                const std::string s(v);
+                if (s == "layers") return CheckpointMode::Layers;
+                if (s == "1" || s == "first") return CheckpointMode::First;
+                return CheckpointMode::Off;
             }();
-            if (per_layer || l == LB) {
+            if (mode == CheckpointMode::Layers || (mode == CheckpointMode::First && l == LB)) {
                 char what[96];
-                if (per_layer)
+                if (mode == CheckpointMode::Layers)
                     std::snprintf(what, sizeof what, "a prompt layer (layer %lld) of the first chunk", (long long) l);
                 else
                     std::snprintf(what, sizeof what, "the first prompt layer's kernels");

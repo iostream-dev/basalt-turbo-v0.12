@@ -403,6 +403,9 @@ resident-experts.doc = {type = "switch", default = "on with a profile", text = "
 resident-budget-gib.flag = {value = "N", type = "custom"}
 resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\nthe page-locked copy can be smaller to leave the RAM floor free."
 resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}
+prompt-lend-ram-mib.flag = {value = "N", type = "i64", min = -1, default = -1}
+prompt-lend-ram-mib.help = "cap RAM backing of GPU-resident prompt-lendable expert slots at N MiB\n(-1 = unbounded, the default; 0 = off: keep spilled experts and adaptive\nswap spares in RAM, refill lent slots from the file)"
+no-prompt-lend-ram.help = "do not back GPU-resident prompt-lendable expert slots in RAM\n(same as --prompt-lend-ram-mib 0)"
 diag-batch-check.flag = {by_hand = true}
 diag-batch-check.doc = {binary = "CLI", text = "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."}
 diag-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["deepseek41"], by_hand = true}
@@ -680,6 +683,12 @@ thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thi
 thinking-max-codeblocks.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
 thinking-max-codeblocks.help = "end the thinking and let the model answer once it completes N fenced code blocks inside the thinking (0 = off; e.g. 6-8 stops runaway draft-rewrite loops)"
 thinking-max-codeblocks.doc = {type = "integer", default = "`0`", text = "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."}
+thinking-loop-ngram.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
+thinking-loop-ngram.help = "end the thinking when the same N-token phrase repeats inside the thinking (0 = off; e.g. 8 stops multi-token phrase loops)"
+thinking-loop-ngram.doc = {type = "integer", default = "`0`", text = "Token length of the rolling phrase-loop detector in thinking; `0` turns it off (e.g. `8`)."}
+thinking-loop-ngram-repeats.flag = {value = "N", type = "budget", default = 4, scope = "entry"}
+thinking-loop-ngram-repeats.help = "non-overlapping repeats of a thinking-loop-ngram phrase within 512 thinking tokens before ending thinking"
+thinking-loop-ngram-repeats.doc = {type = "integer", default = "`4`", text = "Non-overlapping repeats of an N-gram within 512 thinking tokens that end thinking."}
 force-call-on-reopen.flag = {action = "switch"}
 force-call-on-reopen.help = "for models that think in blocks: when tools are offered and the model opens a second thinking block before saying anything or calling a tool, close it and force a call, as tool_choice required would (default: the model decides)"
 force-call-on-reopen.doc = {type = "switch", default = "off", text = "For a model that thinks in blocks: when tools are offered and it opens a second thinking block before saying anything or calling a tool, close the block and force a call, as `tool_choice` `required` would. Off: the model decides."}

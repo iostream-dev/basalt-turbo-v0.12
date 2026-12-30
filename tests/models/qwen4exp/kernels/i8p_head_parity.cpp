@@ -173,6 +173,16 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
                 "%zu; i8p_vhead: exact entries a column %.1f (mean over k 1..64)\n",
                 n, TW, exact_d, ids.size(), TM, rows_d, columns ? (double) listed / (double) columns : 0.0);
     CK(cudaFree(idd));
+    // P1-8: verify 32- and 64-row w8a8_vhead_full bitwise against i8p_head
+    for (int T : {32, 64}) {
+        if (!w8a8_vhead_full_supported(K, n, T)) continue;
+        w8a8_quantize(x, key, K, T, s);
+        i8p_head(h.planes, K, n, key, T, yr, s);
+        w8a8_vhead_full(h.planes, K, n, key, T, y, s);
+        CK(cudaStreamSynchronize(s));
+        const size_t d = differ(down(y, (size_t) T * n), down(yr, (size_t) T * n));
+        if (d) fail("w8a8_vhead_full", T, 0, (long) d);
+    }
 }
 
 template <class F>
@@ -236,7 +246,7 @@ int main(int argc, char** argv) {
     for (int seed = 1; seed <= seeds && !bench; ++seed) {
         std::mt19937 rng(seed);
         Head h = make_head(n_out, rng);
-        std::vector<float> xs((size_t) TW * K);
+        std::vector<float> xs((size_t) std::max(TW, 64) * K);
         std::normal_distribution<float> nd(0.0f, 1.0f);
         for (size_t i = 0; i < xs.size(); ++i) xs[i] = nd(rng) * (i % 211 == 0 ? 20.0f : 1.0f);
         CK(cudaMemcpy(x, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice));

@@ -190,6 +190,21 @@ void synthetic() {
     CHECK(!whole.encode_proposal(std::string(49, 'x'), proposal));
     CHECK(whole.encode("x<|ctl|>y", true, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
+    // Isolated bytes, one-token memo hits and literal boundaries in the same stream.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (Tokenizer* entry : {&t, &whole}) {
+            CHECK(entry->encode("123<|ctl|>ab456", true, {}, {}, ids, err));
+            CHECK((ids == std::vector<int32_t>{'1', '2', '3', 261, 256, '4', '5', '6'}));
+            for (int ch = 0; ch < 256; ++ch) {
+                CHECK(entry->encode(std::string(1, (char) ch), false, {}, {}, ids, err));
+                CHECK(ids.size() == 1 && ids.front() == ch);
+            }
+        }
+    }
+    for (int ch = 0; ch < 256; ++ch) {
+        CHECK(whole.encode_proposal(std::string(1, (char) ch), proposal));
+        CHECK(proposal.size() == 1 && proposal.front() == ch);
+    }
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
     // a merges.txt saved with CRLF line ends reads like the LF one
@@ -849,6 +864,14 @@ void memo_and_map_edges() {
     CHECK(t.encode("ab", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{2}));
     CHECK(t.encode("z", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{10}));
     CHECK(!t.encode("x", false, {}, {}, ids, err));   // missing single byte returns false cleanly
+    // Single-byte fast path in encode_proposal: valid bytes and missing-byte failure on a partial vocabulary
+    Tokenizer partial;
+    partial.set_pretokenize(kQwen35);
+    partial.set_ignore_merges(true);
+    CHECK(partial.load("{\"z\":10,\"1\":3,\"a\":0,\"b\":1,\"ab\":2}", "a b", "[]", err));
+    CHECK(partial.encode_proposal("z1ab", ids) && (ids == std::vector<int32_t>{10, 3, 2}));
+    CHECK(!partial.encode_proposal("x", ids));
+    CHECK(!partial.encode_proposal("z1x", ids));
 }
 
 }  // namespace

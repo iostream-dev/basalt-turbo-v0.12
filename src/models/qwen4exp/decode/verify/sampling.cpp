@@ -18,12 +18,30 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include <cmath>
+#include <cstring>
 #include <exception>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace basalt::core {
 using namespace verify_detail;
+
+namespace {
+constexpr int32_t kRelaxSpecialFrom = 248044;
+
+template <class T, class = void>
+struct HasSamplerRelaxP : std::false_type {};
+template <class T>
+struct HasSamplerRelaxP<T, std::void_t<decltype(std::declval<T&>().relax_p)>> : std::true_type {};
+
+template <class P>
+void clear_sampler_relax_p(P& sp) {
+    if constexpr (HasSamplerRelaxP<P>::value) sp.relax_p = 0.0f;
+    else (void) sp;
+}
+}  // namespace
 
 bool Verifier::head_adapted() const {
     return (last_batch_ ? adapted_ : ss_->adapter >= 0) && g_->adapters->touches(models::qwen4exp::head_place(*g_));
@@ -38,7 +56,7 @@ int Verifier::head_keep() const {
         (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
         return 0;
     if (phase_.active() ? sampling_.think_temperature <= 0.0f : (sampling_.greedy || sampling_.temperature <= 0.0f))
-        return 1;
+        return phase_.relax_active() ? 2 : 1;
     const int n = sampler_list_len(sampling_.top_k, (int) n_vocab_);
     static_assert(kQ80pKeepMax == kI8pKeepMax, "both screened heads keep up to 64 rows a column");
     return n <= kQ80pKeepMax ? n : 0;
@@ -86,6 +104,11 @@ bool Verifier::head_exact_again() const {
     }
     const OnDevice on_device(device_);
     if (head_->i8p() != nullptr) {
+        // Wide windows (> i8p_vhead_columns) run w8a8_vhead_full / i8p_head in record_head, so all logits are exact.
+        if (last_t_ > basalt::kernels::i8p_vhead_columns()) {
+            head_screened_ = false;
+            return true;
+        }
         // a replayed window leaves the plane's host record at the last capture's: round it again from the head input
         basalt::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
         basalt::kernels::i8p_head(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, xq_, last_t_, head_logits_, cs_);
@@ -173,6 +196,7 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
     sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
     sp.n_drawn = 0;
     sp.drafts = nullptr;
+    clear_sampler_relax_p(sp);
     if (bias != nullptr) sp.logit_bias = row_bias_device_;
     basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
                   m_out_, cs_);
@@ -211,6 +235,74 @@ bool Verifier::copy_logits(int t, float* host) const {
     if (head_screened_ && (!head_exact_again() || cudaStreamSynchronize(cs_) != cudaSuccess)) return false;
     return basalt::core::device_copy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+int verify_thinking_relax(Verifier& ver, models::qwen4exp::PhaseSampler& phase, const int32_t* tokens, int32_t* out,
+                          int T, bool sampled, bool has_probe) {
+    if (T <= 1 || tokens == nullptr || out == nullptr) return 0;
+    int a = 0;
+    while (a < T - 1 && tokens[a + 1] == out[a]) ++a;
+    const float rp = phase.active_relax();
+    if (!(rp > 0.0f) || a >= T - 1) return a;
+
+    // Advance a local copy of the thinking phase across the already-matched prefix out[0..a).
+    models::qwen4exp::PhaseSampler sim = phase;
+    if (a > 0) sim.observe(out, a);
+    if (!sim.thinking()) return a;
+
+    if (!sampled) {
+        // Greedy (temp == 0) thinking-only relaxation: accept draft d only if d is top-2 and
+        // logit(top1) - logit(d) <= rp (nats), snapping to strict greedy the instant </think> is emitted.
+        const int n_rem = T - 1 - a;
+        constexpr int S = basalt::kernels::kLogprobStride;
+        std::vector<float> lp((size_t) n_rem * (size_t) S);
+        if (!ver.row_logprobs(a, n_rem, tokens + a + 1, 2, lp.data(), /*bounded=*/true)) return a;
+        int cur = a;
+        for (; cur < T - 1; ++cur) {
+            const int32_t d = tokens[cur + 1];
+            const int32_t pick = out[cur];
+            if (d == pick) {
+                sim.observe(&pick, 1);
+                continue;
+            }
+            if (!sim.thinking()) break;
+            if (d < 0 || d >= kRelaxSpecialFrom || sim.closes_on(d)) break;
+            if (pick < 0 || pick >= kRelaxSpecialFrom || sim.closes_on(pick)) break;
+            const float* row = lp.data() + (size_t) (cur - a) * (size_t) S;
+            int32_t top1_id = -1, top2_id = -1;
+            std::memcpy(&top1_id, &row[2], sizeof(int32_t));
+            std::memcpy(&top2_id, &row[4], sizeof(int32_t));
+            const float top1_lp = row[3];
+            const float top2_lp = row[5];
+            // Require raw top-1 == pick so penalties/bias/mask are never bypassed.
+            if (top1_id != pick || d != top2_id || top2_id < 0) break;
+            if (!std::isfinite(top1_lp) || !std::isfinite(top2_lp) || (top1_lp - top2_lp) > rp) break;
+            out[cur] = d;
+            sim.observe(&d, 1);
+        }
+        return cur;
+    }
+
+    if (!has_probe) return a;
+    // Sampled (temp > 0) thinking-only relaxation: accept draft d if target assigns p(d) >= rp,
+    // snapping to 100% exact verification the instant </think> is emitted.
+    int cur = a;
+    for (; cur < T - 1; ++cur) {
+        const int32_t d = tokens[cur + 1];
+        const int32_t pick = out[cur];
+        if (d == pick) {
+            sim.observe(&pick, 1);
+            continue;
+        }
+        if (!sim.thinking()) break;
+        if (d < 0 || d >= kRelaxSpecialFrom || sim.closes_on(d)) break;
+        if (pick < 0 || pick >= kRelaxSpecialFrom || sim.closes_on(pick)) break;
+        const float pd = ver.draft_prob(cur);
+        if (!std::isfinite(pd) || pd < rp) break;
+        out[cur] = d;
+        sim.observe(&d, 1);
+    }
+    return cur;
 }
 
 }  // namespace basalt::core
